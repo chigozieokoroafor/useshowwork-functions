@@ -101,26 +101,32 @@ async function processCreator(creator: CreatorForCheck, summary: RunSummary): Pr
     );
   }
 
-  if (elapsedDays >= 2) {
-    const neverSent = !creator.lastDeliveryReminderSentAt;
-    const dueAgain = creator.lastDeliveryReminderSentAt
-      ? Date.now() - creator.lastDeliveryReminderSentAt.getTime() >= WEEK_MS
-      : false;
 
-    if (neverSent || dueAgain) {
-      const mostRecentProject = creator.projects[0];
-      const deliveredRecently = mostRecentProject && daysSince(mostRecentProject.createdAt) < 7;
+  /**
+   * This code is commented out because it is not needed at this time.
+   * If you need to send these emails in the future, you can uncomment this code.`
+   * It is used to send ready to use showwork mails.
+   */
+  // if (elapsedDays >= 2) {
+  //   const neverSent = !creator.lastDeliveryReminderSentAt;
+  //   const dueAgain = creator.lastDeliveryReminderSentAt
+  //     ? Date.now() - creator.lastDeliveryReminderSentAt.getTime() >= WEEK_MS
+  //     : false;
 
-      if (!deliveredRecently) {
-        tasks.push(
-          sendDeliverReminderEmail({ to: creator.email, name: creator.name }).then(() => {
-            updates.lastDeliveryReminderSentAt = new Date();
-            summary.deliverReminderSent++;
-          })
-        );
-      }
-    }
-  }
+  //   if (neverSent || dueAgain) {
+  //     const mostRecentProject = creator.projects[0];
+  //     const deliveredRecently = mostRecentProject && daysSince(mostRecentProject.createdAt) < 7;
+
+  //     if (!deliveredRecently) {
+  //       tasks.push(
+  //         sendDeliverReminderEmail({ to: creator.email, name: creator.name }).then(() => {
+  //           updates.lastDeliveryReminderSentAt = new Date();
+  //           summary.deliverReminderSent++;
+  //         })
+  //       );
+  //     }
+  //   }
+  // }
 
   // Every applicable email for this one creator, sent in parallel
   // rather than one after another.

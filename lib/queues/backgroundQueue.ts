@@ -4,18 +4,19 @@ import { getRedisConnection } from '../redis';
 export const BACKGROUND_QUEUE_NAME = 'background-jobs';
 
 export interface BackgroundJobData {
-  jobType: 
-    | 'social-inbox-sync'
-    | 'social-inbox-auto-replies'
-    | 'reporting-sync'
-    | 'billing-offers'
-    | 'calendar-trial-emails'
-    | 'scheduled-publishing-scanner'
-    | 'ai-research'
-    | 'billing-benefit-emails'
-    | 'content-workspace-storage'
-    | 'lifecycle-emails'
-    | 'payment-revenue';
+  jobType:
+  | 'social-inbox-sync'
+  | 'social-inbox-auto-replies'
+  | 'reporting-sync'
+  | 'billing-offers'
+  | 'calendar-trial-emails'
+  | 'scheduled-publishing-scanner'
+  | 'ai-research'
+  | 'billing-benefit-emails'
+  | 'content-workspace-storage'
+  | 'inbox-handoff-notifications'
+  | 'lifecycle-emails'
+  | 'payment-revenue';
   metadata?: Record<string, unknown>;
 }
 
@@ -55,9 +56,9 @@ export async function registerRepeatableBackgroundJobs() {
     { jobType: 'payment-revenue', pattern: '*/15 * * * *' },            // every 15 mins
     { jobType: 'reporting-sync', pattern: '* * * * *' },                // every minute
     { jobType: 'ai-research', pattern: '0 3 * * *' },                   // daily 3:00 AM
-    { jobType: 'calendar-trial-emails', pattern: '0 9 * * *' },         // daily 9:00 AM
+    // { jobType: 'calendar-trial-emails', pattern: '0 9 * * *' },         // daily 9:00 AM
     { jobType: 'content-workspace-storage', pattern: '0 0 * * *' },     // daily midnight
-    { jobType: 'lifecycle-emails', pattern: '0 0 * * *' },              // daily midnight
+    // { jobType: 'lifecycle-emails', pattern: '0 0 * * *' },              // daily midnight
   ];
 
   for (const { jobType, pattern } of schedules) {
