@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { db } from "../db";
-import { canAccessCalendarById } from "../calendarPermissions";
+import { db } from "@/lib/db";
+import { canAccessCalendarById } from "@/lib/calendarPermissions";
 import { SYNC_REPORTING_PLATFORMS, REPORTING_STALE_MS, REPORTING_SCHEDULE_MS, REPORTING_MANUAL_COOLDOWN_MS } from "./capabilities";
 
 const leaseMs = 10 * 60_000;
@@ -18,16 +18,16 @@ export async function enqueueReportingSync(calendarId: string, mode: "automatic"
     if (connection.lastSyncAt && now.getTime() - connection.lastSyncAt.getTime() < age) continue;
     // Cool down failures too; reopening a report must not hammer a provider.
     if (mode !== "connected" && connection.lastSyncAttemptAt && now.getTime() - connection.lastSyncAttemptAt.getTime() < REPORTING_MANUAL_COOLDOWN_MS) continue;
-    await (db as any).reportingSyncJob.upsert({
+    await db.reportingSyncJob.upsert({
       where: { connectionId: connection.id },
       create: { connectionId: connection.id, calendarId }, update: {},
     });
-    await (db as any).reportingSyncJob.updateMany({
+    await db.reportingSyncJob.updateMany({
       where: { connectionId: connection.id, status: { in: ["COMPLETE", "FAILED"] }, nextAttemptAt: { lte: now } },
       data: { status: "PENDING", attempts: 0, leaseToken: null, leaseUntil: null, nextAttemptAt: now },
     });
   }
-  const pending = await (db as any).reportingSyncJob.count({ where: { calendarId, connection: { status: "CONNECTED" }, status: { in: ["PENDING", "RUNNING"] } } });
+  const pending = await db.reportingSyncJob.count({ where: { calendarId, connection: { status: "CONNECTED" }, status: { in: ["PENDING", "RUNNING"] } } });
   return { queued: pending > 0, pending, eligible: connections.length };
 }
 
@@ -41,31 +41,31 @@ export async function runNextReportingJob(calendarId?: string) {
       { status: "RUNNING", leaseUntil: { lt: now } },
     ],
   };
-  const job = await (db as any).reportingSyncJob.findFirst({ where: claimable, orderBy: [{ nextAttemptAt: "asc" }, { id: "asc" }] });
+  const job = await db.reportingSyncJob.findFirst({ where: claimable, orderBy: [{ nextAttemptAt: "asc" }, { id: "asc" }] });
   if (!job) return false;
   if (job.attempts >= 3) {
-    await (db as any).reportingSyncJob.updateMany({ where: { id: job.id, ...claimable }, data: { status: "FAILED", leaseToken: null, leaseUntil: null, nextAttemptAt: new Date(Date.now() + REPORTING_SCHEDULE_MS) } });
+    await db.reportingSyncJob.updateMany({ where: { id: job.id, ...claimable }, data: { status: "FAILED", leaseToken: null, leaseUntil: null, nextAttemptAt: new Date(Date.now() + REPORTING_SCHEDULE_MS) } });
     return true;
   }
   const token = randomUUID();
-  const claimed = await (db as any).reportingSyncJob.updateMany({
+  const claimed = await db.reportingSyncJob.updateMany({
     where: { id: job.id, ...claimable },
     data: { status: "RUNNING", leaseToken: token, leaseUntil: new Date(Date.now() + leaseMs), attempts: { increment: 1 } },
   });
   if (!claimed.count) return false;
   const ownership = { id: job.id, status: "RUNNING", leaseToken: token };
   const heartbeat = setInterval(() => {
-    void (db as any).reportingSyncJob.updateMany({ where: ownership, data: { leaseUntil: new Date(Date.now() + leaseMs) } }).catch(() => {});
+    void db.reportingSyncJob.updateMany({ where: ownership, data: { leaseUntil: new Date(Date.now() + leaseMs) } }).catch(() => {});
   }, 30_000);
   heartbeat.unref();
   try {
     const { syncReportingConnection } = await import("./sync");
     const result = await syncReportingConnection(job.connectionId);
     if (result.status === "FAILED") throw new Error("REPORTING_PROVIDER_FAILED");
-    await (db as any).reportingSyncJob.updateMany({ where: ownership, data: { status: "COMPLETE", leaseToken: null, leaseUntil: null, nextAttemptAt: new Date() } });
+    await db.reportingSyncJob.updateMany({ where: ownership, data: { status: "COMPLETE", leaseToken: null, leaseUntil: null, nextAttemptAt: new Date() } });
   } catch {
     const attempts = job.attempts + 1;
-    await (db as any).reportingSyncJob.updateMany({ where: ownership, data: {
+    await db.reportingSyncJob.updateMany({ where: ownership, data: {
       status: attempts >= 3 ? "FAILED" : "PENDING", leaseToken: null, leaseUntil: null,
       nextAttemptAt: new Date(Date.now() + (attempts >= 3 ? REPORTING_SCHEDULE_MS : attempts * 60_000)),
     } });
@@ -78,7 +78,7 @@ export async function runNextReportingJob(calendarId?: string) {
 /** Bounded scan, oldest first; recent attempts naturally rotate behind stale accounts. */
 export async function scheduleReportingSync() {
   const cutoff = new Date(Date.now() - REPORTING_SCHEDULE_MS);
-  const connections = await (db as any).socialConnection.findMany({
+  const connections = await db.socialConnection.findMany({
     where: { status: "CONNECTED", platform: { in: [...SYNC_REPORTING_PLATFORMS] },
       AND: [{ OR: [{ lastSyncAt: null }, { lastSyncAt: { lt: cutoff } }] },
         { OR: [{ lastSyncAttemptAt: null }, { lastSyncAttemptAt: { lt: cutoff } }] },
@@ -86,15 +86,14 @@ export async function scheduleReportingSync() {
     select: { id: true, calendarId: true }, orderBy: [{ lastReportingCheckAt: { sort: "asc", nulls: "first" } }, { id: "asc" }], take: 100,
   });
   let queued = 0;
-  for (const calendarId of new Set(connections.map((connection: any) => connection.calendarId))) {
-    const result = await enqueueReportingSync(calendarId as string);
+  for (const calendarId of new Set(connections.map(connection => connection.calendarId))) {
+    const result = await enqueueReportingSync(calendarId);
     queued += result.pending;
     // Advance scan coverage only after enqueue/access checking succeeds.
-    await (db as any).socialConnection.updateMany({
-      where: { id: { in: connections.filter((connection: any) => connection.calendarId === calendarId).map((connection: any) => connection.id) } },
+    await db.socialConnection.updateMany({
+      where: { id: { in: connections.filter(connection => connection.calendarId === calendarId).map(connection => connection.id) } },
       data: { lastReportingCheckAt: new Date() },
     });
   }
   return queued;
 }
-

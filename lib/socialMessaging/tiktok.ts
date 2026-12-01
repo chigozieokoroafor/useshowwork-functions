@@ -18,6 +18,13 @@ export function tikTokMessagingAccess(connection: MessagingAccess) {
 export async function freshTikTokMessagingConnection(connection: SocialConnection) {
   const access = tikTokMessagingAccess(connection);
   if (!access.available) throw new Error(access.reason);
+  const updated = await freshTikTokBusinessConnection(connection);
+  if (!tikTokMessagingAccess(updated).available) throw new Error("TikTok messaging was disconnected.");
+  return updated;
+}
+
+export async function freshTikTokBusinessConnection(connection: SocialConnection) {
+  if (connection.status !== "CONNECTED") throw new Error("TikTok Business connection is inactive.");
   if (!connection.tikTokMessagingAccessToken) throw new Error("Reconnect TikTok Business Messaging.");
   if (connection.tikTokMessagingTokenExpiresAt && connection.tikTokMessagingTokenExpiresAt.getTime() > Date.now() + 60_000) return connection;
   if (!connection.tikTokMessagingRefreshToken || !connection.tikTokMessagingRefreshExpiresAt || connection.tikTokMessagingRefreshExpiresAt.getTime() <= Date.now()) throw new Error("TikTok Business Messaging authorization expired. Reconnect messaging.");
@@ -29,7 +36,7 @@ export async function freshTikTokMessagingConnection(connection: SocialConnectio
     tikTokMessagingRefreshExpiresAt: new Date(Date.now() + tokens.refresh_token_expires_in * 1000), tikTokMessagingScopes: tokens.scope,
   } });
   const updated = await db.socialConnection.findUniqueOrThrow({ where: { id: connection.id } });
-  if (!tikTokMessagingAccess(updated).available || !updated.tikTokMessagingAccessToken) throw new Error("TikTok messaging was disconnected.");
+  if (updated.status !== "CONNECTED" || updated.tikTokMessagingBusinessId !== connection.tikTokMessagingBusinessId || !updated.tikTokMessagingAccessToken) throw new Error("TikTok messaging was disconnected.");
   return updated;
 }
 

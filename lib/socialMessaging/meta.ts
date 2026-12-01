@@ -1,15 +1,27 @@
+import { hasInstagramScope, instagramGraphOrigin, usesInstagramLogin } from "@/lib/instagramLoginScopes";
 import type { SocialConnection, SocialPlatform } from "@prisma/client";
+
+export class MetaMessagingWindowClosedError extends Error {
+  readonly code = "MESSAGING_WINDOW_CLOSED";
+
+  constructor(platform: "FACEBOOK" | "INSTAGRAM") {
+    super(`${platform === "INSTAGRAM" ? "Instagram" : "Facebook"}’s reply window has closed. You can reply after this person sends you another message.`);
+    this.name = "MetaMessagingWindowClosedError";
+  }
+}
 
 export async function sendMetaInboxMessage({
   connection,
   instagramPageId,
   recipientId,
   text,
+  offerHandoff,
 }: {
   connection: SocialConnection;
   instagramPageId?: string | null;
   recipientId: string;
   text: string;
+  offerHandoff?: boolean;
 }) {
   if (connection.platform !== "FACEBOOK" && connection.platform !== "INSTAGRAM") {
     throw new Error("This platform’s inbox is not enabled yet.");
@@ -17,7 +29,9 @@ export async function sendMetaInboxMessage({
   if (!connection.accessToken) throw new Error("Reconnect this account to enable replies.");
   if (connection.status !== "CONNECTED" || (connection.accessTokenExpiresAt && connection.accessTokenExpiresAt.getTime() <= Date.now())) throw new Error("Reconnect this account before replying.");
   if (!recipientId.trim() || !text.trim()) throw new Error("Select a recipient and enter a reply.");
-  const endpointId = connection.platform === "INSTAGRAM"
+  const direct = usesInstagramLogin(connection);
+  if (direct && !hasInstagramScope(connection.tokenScopes, "instagram_business_manage_messages")) throw new Error("Reconnect Instagram Login and grant messaging access.");
+  const endpointId = connection.platform === "INSTAGRAM" && !direct
     ? instagramPageId
     : connection.platformAccountId;
   if (!endpointId) {
@@ -26,13 +40,13 @@ export async function sendMetaInboxMessage({
       : "Reconnect this account to enable replies.");
   }
   const version = process.env.META_GRAPH_API_VERSION || "v26.0";
-  const response = await fetch(`https://graph.facebook.com/${version}/${endpointId}/messages`, {
+  const response = await fetch(`${instagramGraphOrigin(direct)}/${version}/${endpointId}/messages`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       recipient: { id: recipientId },
-      ...(connection.platform === "INSTAGRAM" ? { messaging_type: "RESPONSE" } : {}),
-      message: { text },
+      ...(connection.platform === "INSTAGRAM" && !direct ? { messaging_type: "RESPONSE" } : {}),
+      message: { text, ...(offerHandoff && connection.platform === "FACEBOOK" ? {quick_replies:[{content_type:"text",title:"Yes, connect me",payload:"SHOWWORK_TEAM_YES"},{content_type:"text",title:"No, keep helping",payload:"SHOWWORK_TEAM_NO"}]} : {}) },
       access_token: connection.accessToken,
     }),
     cache: "no-store",
@@ -50,6 +64,9 @@ export async function sendMetaInboxMessage({
   };
   if (!response.ok || result.error) {
     const metaError = result.error;
+    if (metaError?.code === 10 && metaError.error_subcode === 2534022) {
+      throw new MetaMessagingWindowClosedError(connection.platform);
+    }
     const diagnostics = [
       typeof metaError?.code === "number" ? `code=${metaError.code}` : null,
       typeof metaError?.error_subcode === "number" ? `subcode=${metaError.error_subcode}` : null,
@@ -98,12 +115,14 @@ export async function getFacebookMessengerProfile({
 export async function getInstagramMessagingProfile({
   instagramScopedUserId,
   pageAccessToken,
+  direct = false,
 }: {
   instagramScopedUserId: string;
   pageAccessToken: string;
+  direct?: boolean;
 }): Promise<{ name: string | null; username: string | null } | null> {
   const version = process.env.META_GRAPH_API_VERSION || "v26.0";
-  const url = new URL(`https://graph.facebook.com/${version}/${encodeURIComponent(instagramScopedUserId)}`);
+  const url = new URL(`${instagramGraphOrigin(direct)}/${version}/${encodeURIComponent(instagramScopedUserId)}`);
   url.searchParams.set("fields", "name,username");
   url.searchParams.set("access_token", pageAccessToken);
   try {
@@ -126,12 +145,12 @@ export function metaWebhookPlatform(object: string): SocialPlatform | null {
   return null;
 }
 
-export async function subscribeMetaMessagingAccount(accountId: string, accessToken: string, platform: "FACEBOOK" | "INSTAGRAM") {
+export async function subscribeMetaMessagingAccount(accountId: string, accessToken: string, platform: "FACEBOOK" | "INSTAGRAM", direct = false) {
   const version = process.env.META_GRAPH_API_VERSION || "v26.0";
   // Instagram DMs only need the `messages` event. Keep Facebook's
   // established subscription fields unchanged.
   const fields = platform === "FACEBOOK" ? "messages,messaging_postbacks" : "messages";
-  const response = await fetch(`https://graph.facebook.com/${version}/${accountId}/subscribed_apps`, {
+  const response = await fetch(`${instagramGraphOrigin(direct)}/${version}/${accountId}/subscribed_apps`, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ subscribed_fields: fields, access_token: accessToken }),
@@ -139,4 +158,17 @@ export async function subscribeMetaMessagingAccount(accountId: string, accessTok
   });
   const data = await response.json().catch(() => ({})) as { success?: boolean; error?: { message?: string } };
   if (!response.ok || data.error || data.success !== true) throw new Error(data.error?.message || `Meta webhook subscription was not confirmed (${response.status}).`);
+}
+
+export async function subscribeMetaCommentAccount(accountId: string, accessToken: string, platform: "FACEBOOK" | "INSTAGRAM", direct = false, messaging = false) {
+  const version = process.env.META_GRAPH_API_VERSION || "v26.0";
+  const fields = platform === "FACEBOOK" ? (messaging ? "feed,messages,messaging_postbacks" : "feed") : (messaging ? "comments,messages" : "comments");
+  const response = await fetch(`${instagramGraphOrigin(direct)}/${version}/${encodeURIComponent(accountId)}/subscribed_apps`, {
+    method: "POST", redirect: "error", cache: "no-store",
+    headers: { Authorization: `Bearer ${accessToken}` },
+    body: new URLSearchParams({ subscribed_fields: fields }),
+    signal: AbortSignal.timeout(8000),
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok || data?.success !== true) throw new Error("Meta did not confirm the comment webhook subscription.");
 }

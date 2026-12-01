@@ -1,5 +1,9 @@
+import { syncSocialPostComments } from "@/lib/socialComments/service";
+import { refreshInstagramLoginConnection } from "@/lib/instagramLoginConnection";
+import { usesInstagramLogin } from "@/lib/instagramLoginScopes";
 import { Prisma, type SocialConnection } from "@prisma/client";
-import { canAccessCalendarById } from "../calendarPermissions";
+import { canAccessCalendarById } from "@/lib/calendarPermissions";
+import { SYNC_REPORTING_PLATFORMS } from "./capabilities";
 import { db } from "@/lib/db";
 import { getSocialReportingAdapter } from "@/lib/reporting/adapters";
 import { utcSnapshotDate } from "@/lib/socialReporting";
@@ -65,7 +69,8 @@ async function syncConnection(initialConnection: SocialConnection & {
   try {
     let connection: SocialConnection = initialConnection;
     const expiring = connection.accessTokenExpiresAt && connection.accessTokenExpiresAt.getTime() <= Date.now() + 60_000;
-    if (expiring && adapter.refreshConnection) connection = await adapter.refreshConnection(connection);
+    if (usesInstagramLogin(connection)) connection = await refreshInstagramLoginConnection(connection);
+    else if (expiring && adapter.refreshConnection) connection = await adapter.refreshConnection(connection);
     else if (expiring) throw new Error(`${connection.platform} connection has expired. Reconnect the account to continue reporting.`);
 
     // Account-level analytics and the native platform feed are the source
@@ -96,17 +101,6 @@ async function syncConnection(initialConnection: SocialConnection & {
       await db.socialAccountMetricSnapshot.updateMany({
         where: { socialConnectionId: connection.id },
         data: { reach: null, impressions: null, views: null, engagement: null, additionalMetrics: Prisma.JsonNull },
-      });
-    }
-
-    const facebookPageLikes = accountMetrics.additionalMetrics?.pageLikes;
-    if (connection.platform === "FACEBOOK" && typeof facebookPageLikes === "number" && facebookPageLikes < 100) {
-      // Meta does not provide Page Insights below this eligibility threshold.
-      // Remove previous empty/zero Insight readings so the report does not
-      // keep presenting them as valid history after the limitation is known.
-      await db.socialAccountMetricSnapshot.updateMany({
-        where: { socialConnectionId: connection.id },
-        data: { reach: null, impressions: null, views: null, engagement: null },
       });
     }
 
@@ -202,6 +196,9 @@ async function syncConnection(initialConnection: SocialConnection & {
         ].join("; ").slice(0, 2000) || null,
       },
     });
+    if (process.env.META_COMMENTS_ENABLED === "true" && (["INSTAGRAM", "FACEBOOK"].includes(connection.platform) || connection.platform === "TIKTOK" && process.env.TIKTOK_COMMENTS_ENABLED === "true")) {
+      await syncSocialPostComments(connection).catch(() => console.warn("Social comments sync deferred."));
+    }
     return { connectionId: connection.id, status: "SYNCED" as const, postsUpdated: postMetrics.size };
   } catch (error) {
     const message = error instanceof Error ? error.message : "Social reporting sync failed.";
@@ -220,7 +217,7 @@ async function syncConnection(initialConnection: SocialConnection & {
 /** Sync each account independently so one provider failure never blocks others. */
 async function syncConnections(calendarId?: string) {
   const connections = await db.socialConnection.findMany({
-    where: { platform: { not: "WHATSAPP" }, status: { in: ["CONNECTED", "NEEDS_REAUTH"] }, ...(calendarId ? { calendarId } : {}) },
+    where: { platform: { in: [...SYNC_REPORTING_PLATFORMS] }, status: { in: ["CONNECTED", "NEEDS_REAUTH"] }, ...(calendarId ? { calendarId } : {}) },
     include: {
       publishedPosts: {
         where: { status: "PUBLISHED" },
@@ -235,7 +232,7 @@ async function syncConnections(calendarId?: string) {
       results.push({ connectionId: connection.id, status: "NEEDS_REAUTH" as const });
       continue;
     }
-    results.push(await syncConnection(connection));
+    if (await canAccessCalendarById(connection.calendarId)) results.push(await syncConnection(connection));
   }
   return { total: connections.length, results };
 }
@@ -252,14 +249,9 @@ export async function syncCalendarSocialReporting(calendarId: string) {
 export async function syncReportingConnection(connectionId: string) {
   const connection = await db.socialConnection.findUnique({
     where: { id: connectionId },
-    include: {
-      publishedPosts: {
-        where: { status: "PUBLISHED" },
-        select: { id: true, platformPostId: true, providerReference: true, publishedAt: true },
-        orderBy: { publishedAt: "desc" },
-        take: 100,
-      },
-    },
+    include: { publishedPosts: { where: { status: "PUBLISHED" },
+      select: { id: true, platformPostId: true, providerReference: true, publishedAt: true },
+      orderBy: { publishedAt: "desc" }, take: 100 } },
   });
   if (!connection || connection.status !== "CONNECTED" || !getSocialReportingAdapter(connection.platform) || !(await canAccessCalendarById(connection.calendarId))) {
     return { status: "SKIPPED" as const };

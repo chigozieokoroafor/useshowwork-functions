@@ -1,8 +1,8 @@
+import { instagramGraphOrigin, usesInstagramLogin } from "@/lib/instagramLoginScopes";
 import type { SocialConnection } from "@prisma/client";
 import type { NormalizedSocialMetrics, PublishedPostRef, SocialAccountPostRecord, SocialReportingAdapter } from "@/lib/reporting/types";
 
 const GRAPH_VERSION = process.env.META_GRAPH_API_VERSION || "v26.0";
-const GRAPH_BASE = `https://graph.facebook.com/${GRAPH_VERSION}`;
 
 type GraphError = { error?: { message?: string; code?: number; error_subcode?: number } };
 
@@ -11,13 +11,15 @@ type InstagramGraphRequestError = Error & {
   metaSubcode?: number;
 };
 
-async function graphGet<T>(path: string, token: string, params: Record<string, string> = {}): Promise<T> {
-  const url = new URL(`${GRAPH_BASE}${path}`);
-  url.search = new URLSearchParams({ ...params, access_token: token }).toString();
-  const response = await fetch(url, { cache: "no-store" });
-  const data = await response.json().catch(() => ({})) as T & GraphError;
+async function graphGet<T>(path: string, token: string, params: Record<string, string> = {}, direct = false): Promise<T> {
+  const url = new URL(`${instagramGraphOrigin(direct)}/${GRAPH_VERSION}${path}`);
+  url.search = new URLSearchParams(params).toString();
+  const response = await fetch(url, { cache: "no-store", headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000) });
+  const data = await response.json().catch(() => {
+    throw new Error("Instagram returned an invalid reporting response. Try syncing again.");
+  }) as T & GraphError;
   if (!response.ok || data.error) {
-    const detail = data.error?.message || `Instagram reporting request failed (${response.status}).`;
+    const detail = data.error?.message?.replaceAll(token, "[redacted]") || `Instagram reporting request failed (${response.status}).`;
     const code = typeof data.error?.code === "number" ? ` (Meta code ${data.error.code})` : "";
     const request = path.replace(/^\/+/, "");
     const error = new Error(data.error?.code === 190
@@ -28,6 +30,12 @@ async function graphGet<T>(path: string, token: string, params: Record<string, s
     throw error;
   }
   return data;
+}
+
+function isUnsupportedMetric(error: unknown): boolean {
+  const graphError = error as InstagramGraphRequestError;
+  return graphError.metaCode === 100 && graphError.metaSubcode !== 33 &&
+    /metric/i.test(graphError.message) && /invalid|unsupported|not supported|must be|valid/i.test(graphError.message);
 }
 
 function valueFromInsights(data: UserInsight[], name: string) {
@@ -42,7 +50,7 @@ type UserInsight = {
   total_value?: { value?: number };
 };
 
-async function readAccountPosts(accountId: string, token: string): Promise<SocialAccountPostRecord[]> {
+async function readAccountPosts(accountId: string, token: string, canReadInsights: boolean, direct: boolean): Promise<SocialAccountPostRecord[]> {
   const until = new Date();
   const since = new Date(until.getTime() - 366 * 24 * 60 * 60 * 1000);
   const posts: SocialAccountPostRecord[] = [];
@@ -60,7 +68,7 @@ async function readAccountPosts(accountId: string, token: string): Promise<Socia
       since: String(Math.floor(since.getTime() / 1000)),
       until: String(Math.floor(until.getTime() / 1000)),
       ...(after ? { after } : {}),
-    });
+    }, direct);
     for (const media of result.data ?? []) {
       const publishedAt = media.timestamp ? new Date(media.timestamp) : null;
       if (!publishedAt || !Number.isFinite(publishedAt.getTime())) continue;
@@ -80,10 +88,29 @@ async function readAccountPosts(accountId: string, token: string): Promise<Socia
     after = result.paging?.cursors?.after;
     if (!result.paging?.next || !after) break;
   }
+  if (canReadInsights) {
+    // Native posts need their own media insights too, including content that
+    // was published outside Showwork. Bound concurrency to avoid a request
+    // burst against Meta when importing a larger account history.
+    for (let offset = 0; offset < posts.length; offset += 3) {
+      await Promise.all(posts.slice(offset, offset + 3).map(async post => {
+        const insights = await readMediaInsights(post.platformPostId, token, direct);
+        post.reach = valueFromInsights(insights, "reach");
+        post.views = valueFromInsights(insights, "views");
+        post.shares = valueFromInsights(insights, "shares");
+        post.saves = valueFromInsights(insights, "saved");
+        const interactions = valueFromInsights(insights, "total_interactions");
+        if (interactions !== null) post.engagement = interactions;
+        else if ([post.likes, post.comments, post.shares, post.saves].every(value => value != null)) {
+          post.engagement = post.likes! + post.comments! + post.shares! + post.saves!;
+        }
+      }));
+    }
+  }
   return posts;
 }
 
-async function readAccountInsights(accountId: string, token: string) {
+async function readAccountInsights(accountId: string, token: string, direct: boolean) {
   const until = new Date();
   const since = new Date(until.getTime() - 29 * 24 * 60 * 60 * 1000);
   const range = {
@@ -109,7 +136,7 @@ async function readAccountInsights(accountId: string, token: string) {
         ...range,
         metric,
         metric_type: metricType,
-      });
+      }, direct);
       const insight = result.data?.find((entry) => entry.name === metric);
       if (metric === "views") {
         const seriesTotal = insight?.values?.reduce((sum, item) =>
@@ -120,6 +147,7 @@ async function readAccountInsights(accountId: string, token: string) {
       }
       if (insight) data.push(insight);
     } catch (error) {
+      if (!isUnsupportedMetric(error)) throw error;
       // Keep other metrics available, but make an unavailable metric visible
       // in server logs rather than silently treating it as a real zero.
       const detail = error instanceof Error ? error.message : "Unknown insights error";
@@ -174,15 +202,16 @@ async function readAccountInsights(accountId: string, token: string) {
   return { dailySnapshots, rangeViews, warnings };
 }
 
-async function readMediaInsights(mediaId: string, token: string) {
+async function readMediaInsights(mediaId: string, token: string, direct: boolean) {
   try {
     const result = await graphGet<{ data?: UserInsight[] }>(
       `/${mediaId}/insights`,
       token,
-      { metric: "reach,views,saved,shares,total_interactions" },
+      { metric: "reach,views,saved,shares,total_interactions" }, direct,
     );
     return result.data ?? [];
-  } catch {
+  } catch (error) {
+    if (!isUnsupportedMetric(error)) throw error;
     // Some metric names vary by media type and API version. Retry each
     // metric separately so a single unsupported metric does not hide the
     // metrics this account can provide.
@@ -190,10 +219,11 @@ async function readMediaInsights(mediaId: string, token: string) {
     for (const metric of ["reach", "views", "saved", "shares", "total_interactions"]) {
       try {
         const result = await graphGet<{ data?: UserInsight[] }>(
-          `/${mediaId}/insights`, token, { metric },
+          `/${mediaId}/insights`, token, { metric }, direct,
         );
         values.push(...(result.data ?? []));
-      } catch {
+      } catch (error) {
+        if (!isUnsupportedMetric(error)) throw error;
         // Unsupported for this media/account: leave it unavailable.
       }
     }
@@ -205,25 +235,24 @@ export const instagramReportingAdapter: SocialReportingAdapter = {
   platform: "INSTAGRAM",
 
   async fetchAccountMetrics(connection: SocialConnection): Promise<NormalizedSocialMetrics> {
+    const direct = usesInstagramLogin(connection);
+    const insightsScope = direct ? "instagram_business_manage_insights" : "instagram_manage_insights";
     const scopes = new Set((connection.tokenScopes ?? "").split(/[\s,]+/).filter(Boolean));
     if (!connection.accessToken) throw new Error("Instagram connection needs to be renewed.");
     const [profile, insights, accountPosts] = await Promise.all([
       graphGet<{ followers_count?: number; media_count?: number }>(
         `/${connection.platformAccountId}`,
         connection.accessToken,
-        { fields: "followers_count,media_count" },
+        { fields: "followers_count,media_count" }, direct,
       ),
-      scopes.has("instagram_manage_insights")
-        ? readAccountInsights(connection.platformAccountId, connection.accessToken)
+      scopes.has(insightsScope)
+        ? readAccountInsights(connection.platformAccountId, connection.accessToken, direct)
         : Promise.resolve({
             dailySnapshots: [],
             rangeViews: null,
-            warnings: ["Instagram Insights permission is missing; account metrics cannot be read until the account is reconnected with instagram_manage_insights."],
+            warnings: [`Instagram Insights permission is missing; reconnect and grant ${insightsScope}.`],
           }),
-      readAccountPosts(connection.platformAccountId, connection.accessToken).catch((error) => {
-        console.warn("Instagram account post list could not be read:", error);
-        return [];
-      }),
+      readAccountPosts(connection.platformAccountId, connection.accessToken, scopes.has(insightsScope), direct),
     ]);
     const latest = insights.dailySnapshots.at(-1);
     const snapshotDate = new Date(`${new Date().toISOString().slice(0, 10)}T00:00:00.000Z`);
@@ -252,6 +281,8 @@ export const instagramReportingAdapter: SocialReportingAdapter = {
 
   async fetchPostMetrics(connection: SocialConnection, posts: PublishedPostRef[]) {
     if (!connection.accessToken) throw new Error("Instagram connection needs to be renewed.");
+    const direct = usesInstagramLogin(connection);
+    const insightsScope = direct ? "instagram_business_manage_insights" : "instagram_manage_insights";
     const results = new Map<string, NormalizedSocialMetrics>();
     for (const post of posts) {
       if (!post.platformPostId) continue;
@@ -264,8 +295,9 @@ export const instagramReportingAdapter: SocialReportingAdapter = {
           timestamp?: string;
         }>(`/${post.platformPostId}`, connection.accessToken, {
           fields: "media_type,like_count,comments_count,permalink,timestamp",
-        });
-        const insights = await readMediaInsights(post.platformPostId, connection.accessToken);
+        }, direct);
+        const insights = (connection.tokenScopes ?? "").split(/[\s,]+/).includes(insightsScope)
+          ? await readMediaInsights(post.platformPostId, connection.accessToken, direct) : [];
         const reach = valueFromInsights(insights, "reach");
         const views = valueFromInsights(insights, "views");
         const likes = typeof media.like_count === "number" ? media.like_count : null;

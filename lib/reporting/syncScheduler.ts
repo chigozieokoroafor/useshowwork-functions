@@ -17,8 +17,8 @@ export async function triggerReportingSync(): Promise<ReportingSyncResult> {
     process.env.INTERNAL_APP_URL ||
     process.env.APP_URL ||
     process.env.NEXT_PUBLIC_APP_URL ||
-    "http://localhost:3000";
-  const baseUrl = rawBaseUrl.replace(/\/+$/, "");
+    "https://useshowwork.com";
+      const baseUrl = rawBaseUrl.replace(/\/+$/, "");
 
   if (secret) {
     const endpoint = `${baseUrl}/api/cron/reporting-sync`;
