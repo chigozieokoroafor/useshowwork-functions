@@ -490,8 +490,9 @@ export async function createCarouselContainer({
 export async function waitForContainerReady(
   containerId: string,
   pageAccessToken: string,
-  maxAttempts = 5,
-  direct = false
+  maxAttempts = 15,
+  direct = false,
+  pollIntervalMs = 3_000
 ): Promise<void> {
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const result =
@@ -527,7 +528,7 @@ export async function waitForContainerReady(
 
     if (attempt < maxAttempts - 1) {
       await new Promise<void>((resolve) => {
-        setTimeout(resolve, 60_000);
+        setTimeout(resolve, pollIntervalMs);
       });
     }
   }
@@ -549,15 +550,29 @@ export async function publishContainer(
 ): Promise<string> {
   /* canonical-integration-boundary */ if (publishingIntegrationInstalled()) { await assertLegacyPublishingAllowed("lib/instagram.ts#publishContainer@537"); } /* end-canonical-integration-boundary */
 
-  const result = await graphPost<{ id: string }>(
-    `/${igUserId}/media_publish`,
-    {
-      creation_id: containerId,
-      access_token: pageAccessToken,
-    }, direct
-  );
+  let result: { id: string } | null = null;
+  const maxRetries = 3;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      result = await graphPost<{ id: string }>(
+        `/${igUserId}/media_publish`,
+        {
+          creation_id: containerId,
+          access_token: pageAccessToken,
+        }, direct
+      );
+      break;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      const isNotReady = msg.includes("subcode=2207027") || msg.includes("code=9007");
+      if (!isNotReady || attempt === maxRetries) {
+        throw err;
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 4_000));
+    }
+  }
 
-  if (!result.id) {
+  if (!result?.id) {
     throw new Error(
       "Instagram did not return the published media ID."
     );

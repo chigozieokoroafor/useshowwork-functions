@@ -181,13 +181,13 @@ export function createInstagramPublisher(
           videoUrl: isVideo ? publicUrlFor(asset.fileKey) : undefined,
           caption,
         });
-        if (isVideo)
-          await waitForContainerReady(
-            containerId,
-            instagramAccessToken,
-            5,
-            direct,
-          );
+        await waitForContainerReady(
+          containerId,
+          instagramAccessToken,
+          isVideo ? 20 : 15,
+          direct,
+          isVideo ? 15_000 : 3_000,
+        );
         publishRequested = true;
         mediaId = await publishContainer(
           instagramAccountId,
@@ -210,13 +210,13 @@ export function createInstagramPublisher(
             videoUrl: isVideo ? publicUrlFor(asset.fileKey) : undefined,
             isCarouselItem: true,
           });
-          if (isVideo)
-            await waitForContainerReady(
-              childId,
-              instagramAccessToken,
-              5,
-              direct,
-            );
+          await waitForContainerReady(
+            childId,
+            instagramAccessToken,
+            isVideo ? 20 : 15,
+            direct,
+            isVideo ? 15_000 : 3_000,
+          );
           childContainerIds.push(childId);
         }
         const carouselContainerId = await createCarouselContainer({
@@ -226,6 +226,13 @@ export function createInstagramPublisher(
           childContainerIds,
           caption,
         });
+        await waitForContainerReady(
+          carouselContainerId,
+          instagramAccessToken,
+          15,
+          direct,
+          3_000,
+        );
         publishRequested = true;
         mediaId = await publishContainer(
           instagramAccountId,
