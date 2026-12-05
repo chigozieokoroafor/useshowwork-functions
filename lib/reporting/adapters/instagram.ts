@@ -14,7 +14,19 @@ type InstagramGraphRequestError = Error & {
 async function graphGet<T>(path: string, token: string, params: Record<string, string> = {}, direct = false): Promise<T> {
   const url = new URL(`${instagramGraphOrigin(direct)}/${GRAPH_VERSION}${path}`);
   url.search = new URLSearchParams(params).toString();
-  const response = await fetch(url, { cache: "no-store", headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000) });
+  let response!: Response;
+  const maxRetries = 2;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      response = await fetch(url, { cache: "no-store", headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(30_000) });
+      break;
+    } catch (err) {
+      const name = err instanceof Error ? err.name : "";
+      const retryable = name === "TimeoutError" || name === "AbortError" || err instanceof TypeError;
+      if (!retryable || attempt === maxRetries) throw err;
+      await new Promise((resolve) => setTimeout(resolve, (attempt + 1) * 2_000));
+    }
+  }
   const data = await response.json().catch(() => {
     throw new Error("Instagram returned an invalid reporting response. Try syncing again.");
   }) as T & GraphError;
