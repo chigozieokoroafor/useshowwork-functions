@@ -125,7 +125,13 @@ export async function syncSocialPostComments(connection: SocialConnection, onlyP
         where: { socialConnectionId: connection.id, platformPostId, providerCommentId: { notIn: threads.map(thread => thread.id) }, sendState: "NONE" },
       });
       synced++;
-    } catch {
+    } catch (error) {
+      console.warn("Social post comment sync failed", {
+        platform: connection.platform,
+        connectionId: connection.id,
+        platformPostId,
+        reason: error instanceof Error ? error.message.slice(0, 250) : "Unknown error",
+      });
       failed++;
     }
   }

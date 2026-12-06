@@ -33,7 +33,12 @@ async function graph(connection: SocialConnection, url: URL, message?: string) {
     signal: AbortSignal.timeout(8000),
   });
   const data = await response.json();
-  if (!response.ok || data.error) throw new Error(`Meta could not ${message === undefined ? "load comments" : "confirm the reply"} (HTTP ${response.status}).`);
+  if (!response.ok || data.error) {
+    const metaCode = typeof data.error?.code === "number" ? `, code=${data.error.code}` : "";
+    const metaSubcode = typeof data.error?.error_subcode === "number" ? `, subcode=${data.error.error_subcode}` : "";
+    const detail = typeof data.error?.message === "string" ? `: ${data.error.message.replaceAll(connection.accessToken ?? "", "[redacted]").slice(0, 200)}` : "";
+    throw new Error(`Meta could not ${message === undefined ? "load comments" : "confirm the reply"} (HTTP ${response.status}${metaCode}${metaSubcode})${detail}`);
+  }
   return data;
 }
 
