@@ -4,7 +4,7 @@ import { enqueuePublishJob } from '../../lib/queues/publishingQueue';
 import { db } from '../../lib/db';
 import { PUBLISHING_PLATFORMS, statusWhere } from '../../lib/publishing/state';
 import { syncSocialInboxes } from '../../lib/socialMessaging/x';
-import { processSocialInboxAutoReplies } from '../../lib/socialMessaging/autoReply';
+import { triggerSocialInboxAutoReplies } from '../../lib/socialMessaging/autoReplyScheduler';
 import { deliverHandoffNotifications } from '../../lib/socialMessaging/handoffNotifications';
 import { triggerReportingSync } from '../../lib/reporting/syncScheduler';
 import { reconcileOfferExpirations } from '../../lib/billingOffers';
@@ -32,9 +32,9 @@ export async function processBackgroundJob(job: Job<BackgroundJobData>) {
       }
 
       case 'social-inbox-auto-replies': {
-        const summary = await processSocialInboxAutoReplies();
-        console.log('[BullMQ Background] social-inbox-auto-replies finished:', summary);
-        return { success: true, summary };
+        const result = await triggerSocialInboxAutoReplies();
+        console.log('[BullMQ Background] social-inbox-auto-replies finished:', result);
+        return { success: true, ...result };
       }
 
       case 'inbox-handoff-notifications': {

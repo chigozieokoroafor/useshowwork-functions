@@ -1981,6 +1981,7 @@ model SocialConnection {
   platform                     SocialPlatform
   platformAccountId            String
   whatsappBusinessAccountId    String?
+  whatsappSync                  WhatsAppCoexistenceSync?
   accountName                  String?
   username                     String?
   accessToken                  String?                       @db.Text
@@ -1990,6 +1991,9 @@ model SocialConnection {
   tokenScopes                  String?                       @db.Text
   instagramLoginSubjectId      String?
   instagramLoginAuthorizedAt   DateTime?
+  metaAuthorizationAppId       String?
+  metaAuthorizationSubjectId   String?
+  metaAuthorizedAt              DateTime?
   status                       SocialConnectionStatus        @default(CONNECTED)
   connectedAt                  DateTime                      @default(now())
   disconnectedAt               DateTime?
@@ -2021,6 +2025,7 @@ model SocialConnection {
   @@index([calendarId, platform, status])
   @@index([platform, status])
   @@index([instagramLoginSubjectId])
+  @@index([metaAuthorizationAppId, metaAuthorizationSubjectId], map: "SocialConnection_meta_authorization_idx")
   @@index([status, lastReportingCheckAt])
 }
 
@@ -2039,6 +2044,15 @@ model SocialLeadConversation {
   participantUsername    String?
   leadStatus             SocialLeadStatus    @default(NEW)
   unreadCount            Int                 @default(0)
+  assignedCreatorId      String?
+  waitingSince           DateTime?
+  responseStage          Int                 @default(-1)
+  responseVersion        Int                 @default(0)
+  resolvedAt             DateTime?
+  allowAutomaticFollowUp Boolean             @default(false)
+  followUpOptedOutAt     DateTime?
+  followUps              InboxFollowUp[]
+  reopenWithTeam         Boolean             @default(false)
   aiPausedAt             DateTime?
   aiHandoffReason        String?             @db.Text
   aiHandoffAcknowledgedAt DateTime?
@@ -2058,6 +2072,26 @@ model SocialLeadConversation {
   @@unique([socialConnectionId, providerConversationId])
   @@index([calendarId, lastMessageAt])
   @@index([calendarId, platform, leadStatus])
+  @@index([waitingSince])
+}
+
+model InboxFollowUp {
+  id               String @id
+  conversation     SocialLeadConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  conversationId   String
+  anchorMessageId  String
+  replyMessageId   String
+  controlVersion   Int
+  kind             String
+  step             Int @default(1)
+  state            String @default("PENDING")
+  dueAt            DateTime
+  claimedAt        DateTime?
+  processedAt      DateTime?
+  reason           String?
+
+  @@index([state, dueAt])
+  @@index([conversationId, state])
 }
 
 model InboxHandoffNotification {
@@ -2065,6 +2099,7 @@ model InboxHandoffNotification {
   conversation   SocialLeadConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   conversationId String
   eventVersion   Int
+  responseStage  Int @default(-1)
   recipientId    String
   sentAt         DateTime?
   claimedAt      DateTime?
@@ -2073,7 +2108,7 @@ model InboxHandoffNotification {
   lastError      String? @db.Text
   createdAt      DateTime @default(now())
 
-  @@unique([conversationId, eventVersion, recipientId], map: "inbox_handoff_recipient_event_key")
+  @@unique([conversationId, eventVersion, recipientId, responseStage], map: "inbox_handoff_recipient_event_key")
   @@index([sentAt, nextAttemptAt])
 }
 
@@ -2132,6 +2167,8 @@ model SocialLeadMessage {
   autoReplyEligible      Boolean                     @default(false)
   autoReplyClaimedAt     DateTime?
   autoReplyHandledAt     DateTime?
+  isFollowUp             Boolean                     @default(false)
+  isImportedHistory      Boolean                     @default(false)
   autoReplyAttemptCount  Int                         @default(0)
   autoReplyHandoffReason String?                     @db.Text
   sendError              String?                     @db.Text
@@ -2141,14 +2178,76 @@ model SocialLeadMessage {
   @@index([conversationId, platformCreatedAt])
 }
 
+model MetaDataRequest {
+  id                String   @id
+  appId             String
+  subjectId         String?
+  subjectKey        String
+  platforms         String[]
+  kind              String
+  status            String   @default("PENDING_REVIEW")
+  requestedAt       DateTime
+  receivedAt        DateTime @default(now())
+  resolvedAt        DateTime?
+  resolvedBy        String?
+  retentionReason   String?
+
+  @@index([status, receivedAt])
+  @@index([appId, subjectKey, requestedAt])
+}
+
+model WhatsAppCoexistenceSync {
+  connectionId       String           @id
+  connection         SocialConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  historyStatus      String           @default("OFF")
+  contactsStatus     String           @default("OFF")
+  historyProgress    Int              @default(0)
+  historyRequestId   String?
+  contactsRequestId  String?
+  importedMessages   Int              @default(0)
+  startedAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
+  batches            WhatsAppSyncBatch[]
+  contacts           WhatsAppSyncedContact[]
+}
+
+model WhatsAppSyncBatch {
+  id            String                   @id
+  connectionId  String
+  sync          WhatsAppCoexistenceSync  @relation(fields: [connectionId], references: [connectionId], onDelete: Cascade)
+  kind          String
+  payload       Json?
+  attempts      Int                      @default(0)
+  availableAt   DateTime                 @default(now())
+  createdAt     DateTime                 @default(now())
+
+  @@index([availableAt, createdAt])
+  @@index([connectionId, kind])
+}
+
+model WhatsAppSyncedContact {
+  connectionId String
+  sync         WhatsAppCoexistenceSync @relation(fields: [connectionId], references: [connectionId], onDelete: Cascade)
+  participantId String
+  name          String?
+  removed       Boolean                @default(false)
+  eventAt       DateTime
+
+  @@id([connectionId, participantId])
+}
+
 model SocialInboxSettings {
   id                      String         @id @default(uuid())
   calendar                SocialCalendar @relation(fields: [calendarId], references: [id], onDelete: Cascade)
   calendarId              String         @unique
   clientAccessEnabled     Boolean        @default(true)
   aiAutoReplyEnabled      Boolean        @default(false)
+  commentAutoReplyEnabled Boolean        @default(false)
   aiAutoReplyInstructions String?        @db.Text
   aiReplyProfile          Json?
+  responsePolicy          Json?
+  followUpPolicy          Json?
+  setupCompletedAt        DateTime?
   updatedAt               DateTime       @updatedAt
   createdAt               DateTime       @default(now())
 }
