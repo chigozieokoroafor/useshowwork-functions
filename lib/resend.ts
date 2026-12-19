@@ -1,8 +1,15 @@
+import { createHash } from "node:crypto";
 import { CONTENT_WORKSPACE_PLANS } from "@/lib/contentWorkspaceEntitlements";
 import { Resend } from "resend";
 import {nativeApplicationContext} from '@/lib/publishing/nativeApplicationContext';
 
-const resend = new Resend(process.env.RESEND_API_KEY);
+let resendClient: Resend | null = null;
+function getResend(): Resend {
+  if (!resendClient) {
+    resendClient = new Resend(process.env.RESEND_API_KEY);
+  }
+  return resendClient;
+}
 
 const APP_URL =
   process.env.NEXT_PUBLIC_APP_URL ?? "https://useshowwork.com";
@@ -10,23 +17,33 @@ const APP_URL =
 const FROM =
   process.env.RESEND_FROM_EMAIL ?? "Showwork <onboarding@resend.dev>";
 
+export async function sendInboxHandoffEmail({ to, calendarId, conversationId, notificationId, responseStage = -1 }: { to: string; calendarId: string; conversationId: string; notificationId: string; responseStage?: number }) {
+  const url = `${APP_URL}/dashboard/calendars/${encodeURIComponent(calendarId)}?view=inbox&conversation=${encodeURIComponent(conversationId)}`;
+  const headline = responseStage === 3 ? "Urgent inbox conversation" : responseStage >= 1 ? "Customer reply overdue" : "A conversation needs your team";
+  await sendEmail({ from: FROM, to, subject: `${headline} · Showwork`, html: emailShell({
+    eyebrow: "Inbox", headline,
+    body: "Open Showwork to review and respond to the conversation.",
+    ctaLabel: "Open conversation", ctaUrl: url,
+  }) }, `inbox-handoff-${notificationId}`);
+}
+
 const SHOWWORK_LOGO_URL =
   "https://useshowwork.com/images/logo/sw.png";
 
 const CREATIVO_LOGO_URL =
   "https://useshowwork.com/images/logo/creativo.png";
 
-type EmailPayload = Parameters<typeof resend.emails.send>[0];
+type EmailPayload = Parameters<Resend["emails"]["send"]>[0];
 
 /**
  * Central email sender.
  * Keep email delivery independent of the local filesystem and inline attachments.
  * Brand images are referenced through absolute HTTPS URLs from the public site.
  */
-async function sendEmail(input: EmailPayload, idempotencyKey?: string) {
+async function sendEmail(input: EmailPayload, idempotencyKey?: string, transport?: NonNullable<ReturnType<typeof nativeApplicationContext>>["notify"]) {
   const scoped=nativeApplicationContext();
-  if(scoped&&!scoped.notify)throw Error('EXPLICIT_NOTIFICATION_PORT_REQUIRED');
-  const { data, error } = scoped?await scoped.notify!(input as unknown as Record<string,unknown>,idempotencyKey):await resend.emails.send(input, idempotencyKey ? { idempotencyKey } : undefined);
+  if(scoped&&!scoped.notify&&!transport)throw Error('EXPLICIT_NOTIFICATION_PORT_REQUIRED');
+  const { data, error } = transport ? await transport(input as unknown as Record<string,unknown>,idempotencyKey) : scoped?await scoped.notify!(input as unknown as Record<string,unknown>,idempotencyKey):await getResend().emails.send(input, idempotencyKey ? { idempotencyKey } : undefined);
 
   if (error) {
     console.error("[Showwork email] Resend send failed", {
@@ -698,168 +715,31 @@ export async function sendNewUploadReadyForReviewEmail({
 /* LIFECYCLE                                                                    */
 /* -------------------------------------------------------------------------- */
 
+/** One-time account welcome, separate from the weekly workspace campaign. */
 export async function sendWelcomeEmail({
-  to,
-  name,
-}: {
-  to: string;
-  name: string | null;
-}) {
-  const firstName = firstNameOf(name);
-
+  to, name, creatorId,
+}: { to: string; name: string | null; creatorId: string }) {
+  const products = [
+    { name: "Marketing Workspace", description: "Plan content, get approvals, manage conversations and track results for each client.", path: "/dashboard/calendars", action: "Open Marketing Workspace" },
+    { name: "Project Delivery", description: "Share files, collect feedback and deliver finished work in one place.", path: "/dashboard/projects", action: "Open Project Delivery" },
+    { name: "Portfolio", description: "Showcase your work, services and testimonials with one link.", path: "/dashboard/portfolio", action: "Create your portfolio" },
+  ];
   await sendEmail({
-    from: FROM,
-    to,
-    subject: "Welcome to Showwork",
+    from: FROM, to, subject: "Welcome to Showwork — choose where to start",
+    text: `Hi ${firstNameOf(name) ?? "there"},\n\nWelcome to Showwork. Your account is ready. Choose the tool you need today.\n\n${products.map(product => `${product.name}\n${product.description}\n${product.action}: ${APP_URL}${product.path}`).join("\n\n")}\n\nStart with one tool. The others are here whenever you need them.`,
     html: emailShell({
       eyebrow: "Welcome to Showwork",
-      headline: firstName
-        ? `Good to have you here, ${firstName}.`
-        : "Good to have you here.",
-      body: `
-        Showwork helps creators and agencies build portfolios, deliver projects and manage client accounts. Content Workspace brings content, approvals, conversations, leads and analytics together for each client.
-        <br /><br />
-        Your account is ready. Build a portfolio, create a project delivery or start a client workspace from your dashboard.
-      `,
-      detailsHtml: `
-        <div style="padding:18px;background:#F6F8FB;border:1px solid #E3E8EF;border-radius:16px;">
-          <p style="margin:0 0 7px;font-family:Arial,sans-serif;font-size:10px;font-weight:800;letter-spacing:1.1px;text-transform:uppercase;color:#2478FF;">Your Showwork workspace</p>
-          <p style="margin:0;font-family:Arial,sans-serif;font-size:15px;line-height:1.6;font-weight:700;color:#172033;">Show your work. Deliver projects. Manage client accounts.</p>
-        </div>
-      `,
-      ctaLabel: "Open Showwork",
-      ctaUrl: `${APP_URL}/dashboard`,
-      heroImage: true,
-      footer: "Welcome to Showwork. We're glad you're here.",
+      headline: "Your next step starts here.",
+      body: `Hi ${escapeHtml(firstNameOf(name) ?? "there")},<br /><br />Your account is ready. Choose the tool you need today.`,
+      detailsHtml: products.map(product => `
+        <div style="padding:18px 0;border-bottom:1px solid #E3E8EF;">
+          <h2 style="margin:0 0 7px;font-family:Arial,sans-serif;font-size:17px;color:#172033;">${product.name}</h2>
+          <p style="margin:0 0 12px;font-family:Arial,sans-serif;font-size:14px;line-height:1.6;color:#526075;">${product.description}</p>
+          <a href="${escapeHtml(`${APP_URL}${product.path}`)}" style="font-family:Arial,sans-serif;font-size:14px;font-weight:700;color:#1764ED;text-decoration:underline;">${product.action}</a>
+        </div>`).join(""),
+      footer: "Start with one tool. The others are here whenever you need them.",
     }),
-  });
-}
-
-export async function sendPortfolioInviteEmail({
-  to,
-  name,
-}: {
-  to: string;
-  name: string | null;
-}) {
-  const firstName = firstNameOf(name);
-
-  await sendEmail({
-    from: FROM,
-    to,
-    subject: "Your portfolio is free — and ready when you are",
-    html: emailShell({
-      eyebrow: "Portfolio · Free",
-      headline: firstName
-        ? `${firstName}, make the work easy to believe in.`
-        : "Make the work easy to believe in.",
-      body: `
-        Your portfolio is free on Showwork. Give potential clients one polished place to see what you do, what you've made, and why they should trust you with the next brief.
-      `,
-      detailsHtml: `
-        <div style="padding:18px;background:#F6F8FB;border:1px solid #E3E8EF;border-radius:16px;">
-          <p style="margin:0 0 7px;font-family:Arial,sans-serif;font-size:10px;font-weight:800;letter-spacing:1.1px;text-transform:uppercase;color:#2478FF;">A better first impression</p>
-          <p style="margin:0;font-family:Arial,sans-serif;font-size:15px;line-height:1.65;color:#344054;">Your work deserves more than a scattered feed or a folder of links.</p>
-        </div>
-      `,
-      ctaLabel: "Build your portfolio",
-      ctaUrl: `${APP_URL}/dashboard/portfolio`,
-      heroImage: true,
-    }),
-  });
-}
-
-export async function sendProjectManagementIntroEmail({
-  to,
-  name,
-}: {
-  to: string;
-  name: string | null;
-}) {
-  const firstName = firstNameOf(name);
-
-  await sendEmail({
-    from: FROM,
-    to,
-    subject: "There's more to the work than the final delivery",
-    html: emailShell({
-      eyebrow: "Project Delivery · Showwork",
-      headline: firstName
-        ? `${firstName}, take control before delivery day.`
-        : "Take control before delivery day.",
-      body: `
-        Build the brief, assign the work, keep everyone aligned and give your client a live view of progress — before the final files ever arrive.
-        <br /><br />
-        It's the difference between simply finishing work and running a professional operation.
-      `,
-      ctaLabel: "Start a managed project",
-      ctaUrl: `${APP_URL}/dashboard/start`,
-      heroImage: true,
-    }),
-  });
-}
-
-export async function sendCreativoPromoEmail({
-  to,
-  name,
-}: {
-  to: string;
-  name: string | null;
-}) {
-  const firstName = firstNameOf(name);
-
-  await sendEmail({
-    from: FROM,
-    to,
-    subject: "Meet Creativo — the community built around the creative life",
-    html: emailShell({
-      eyebrow: "Showwork × Creativo",
-      headline: firstName
-        ? `${firstName}, you don't have to build alone.`
-        : "You don't have to build alone.",
-      body: `
-        Creativo is a free community for creators who are figuring out the business behind the work — pricing, positioning, better clients, visibility, growth and the things nobody teaches you at the beginning.
-        <br /><br />
-        Showwork helps you run the work. <strong style="color:#FFFFFF;">Creativo helps you grow around it.</strong>
-      `,
-      ctaLabel: "Join Creativo — it's free",
-      ctaUrl: COMMUNITY_URL,
-      dualBrand: true,
-      heroImage: true,
-      accent: "#7C5CFF",
-      footer: "Creativo is a free community for creators, presented by Showwork.",
-    }),
-  });
-}
-
-export async function sendDeliverReminderEmail({
-  to,
-  name,
-}: {
-  to: string;
-  name: string | null;
-}) {
-  const firstName = firstNameOf(name);
-
-  await sendEmail({
-    from: FROM,
-    to,
-    subject: "Ready to send your next delivery?",
-    html: emailShell({
-      eyebrow: "Delivery · Whenever you're ready",
-      headline: firstName
-        ? `${firstName}, got something ready to send?`
-        : "Got something ready to send?",
-      body: `
-        A polished delivery changes how your work feels before the client even opens it.
-        <br /><br />
-        Put the files in one branded, password-protected experience and give the work the finish it deserves.
-      `,
-      ctaLabel: "Deliver a project",
-      ctaUrl: `${APP_URL}/start`,
-      heroImage: true,
-    }),
-  });
+  }, `account-welcome/${creatorId}`);
 }
 
 export async function sendManagedProjectInviteEmail({
@@ -977,47 +857,6 @@ export async function sendPortfolioPaymentFailedEmail({
     }),
   });
 }
-
-export async function sendPortfolioOfflineReminderEmail({
-  to,
-  name,
-  portfolioName,
-  daysOffline,
-}: {
-  to: string;
-  name: string | null;
-  portfolioName: string;
-  daysOffline: number;
-}) {
-  await sendEmail({
-    from: FROM,
-    to,
-    subject: `Reminder: "${portfolioName}" is still offline`,
-    html: emailShell({
-      eyebrow: "Portfolio · Still offline",
-      headline: "Your portfolio is waiting for you.",
-      body: `
-        Hi ${escapeHtml(firstNameOf(name) ?? "there")},<br /><br />
-        <strong style="color:#FFFFFF;">${escapeHtml(portfolioName)}</strong> has been offline for
-        ${daysOffline} day${daysOffline === 1 ? "" : "s"} because its recurring payment is still unresolved.
-      `,
-      detailsHtml: `
-        <div style="padding:16px 18px;background:#FFF7ED;border:1px solid #FED7AA;border-radius:14px;">
-          <p style="margin:0;font-family:Arial,sans-serif;font-size:13px;line-height:1.65;color:#7C2D12;">
-            Update your payment details to bring the client-facing portfolio back online.
-          </p>
-        </div>
-      `,
-      ctaLabel: "Bring it back online",
-      ctaUrl: `${APP_URL}/dashboard/portfolio`,
-      accent: "#F97316",
-    }),
-  });
-}
-
-/* -------------------------------------------------------------------------- */
-/* SPOTLIGHT                                                                   */
-/* -------------------------------------------------------------------------- */
 
 export async function sendSpotlightSubmissionEmail({
   name,
@@ -1256,7 +1095,7 @@ export async function sendDiscountGrantedEmail({
 }
 
 /* -------------------------------------------------------------------------- */
-/* CLIENT WORKSPACE / CALENDAR                                                  */
+/* MARKETING WORKSPACE / CALENDAR                                                  */
 /* -------------------------------------------------------------------------- */
 
 export async function sendCalendarInviteEmail({
@@ -1279,9 +1118,9 @@ export async function sendCalendarInviteEmail({
   await sendEmail({
     from: FROM,
     to,
-    subject: `${invitedByName} invited you to ${clientName}'s client workspace`,
+    subject: `${invitedByName} invited you to ${clientName}'s marketing workspace`,
     html: emailShell({
-      eyebrow: "Content Workspace · You're invited",
+      eyebrow: "Marketing Workspace · You're invited",
       headline: `${invitedByName} wants you in ${clientName}'s workspace.`,
       body: `
         You've been invited to help create and manage content for <strong style="color:#FFFFFF;">${escapeHtml(clientName)}</strong> on Showwork.
@@ -1289,7 +1128,7 @@ export async function sendCalendarInviteEmail({
         Everything you need for the client stays together — content, feedback, approvals and the people working on it.
       `,
       detailsHtml: `
-        ${infoBox("Client workspace", clientName)}
+        ${infoBox("Marketing workspace", clientName)}
         <div style="margin-top:14px;padding:15px 17px;background:#F4F8FF;border:1px solid #D8E7FF;border-radius:14px;">
           <p style="margin:0;font-family:Arial,sans-serif;font-size:13px;line-height:1.6;color:#344054;">
             Your role: ${escapeHtml(roleLabel || "Creative Contributor")}. You can review your assigned feature access before joining.
@@ -1329,7 +1168,7 @@ export async function sendCalendarPostReviewedEmail({
         ? `${clientName} approved the latest content.`
         : `${clientName} has feedback on the latest content.`,
       body: `
-        A new client review has landed in the <strong style="color:#FFFFFF;">${escapeHtml(clientName)}</strong> client workspace.
+        A new client review has landed in the <strong style="color:#FFFFFF;">${escapeHtml(clientName)}</strong> marketing workspace.
         ${approved ? "The post has been approved." : "Take a look at the note and keep the next revision moving."}
       `,
       detailsHtml: note
@@ -1338,7 +1177,7 @@ export async function sendCalendarPostReviewedEmail({
             <p style="margin:0;font-family:Arial,sans-serif;font-size:14px;line-height:1.65;color:${approved ? "#166534" : "#7C2D12"};">“${escapeHtml(note)}”</p>
           </div>`
         : infoBox("Workspace", clientName, approved ? "#16A34A" : "#F97316"),
-      ctaLabel: "Open client workspace",
+      ctaLabel: "Open marketing workspace",
       ctaUrl: calendarUrl,
       heroImage: true,
       accent: approved ? "#16A34A" : "#F97316",
@@ -1362,8 +1201,8 @@ export async function sendCalendarPostResubmittedEmail({
     html: emailShell({
       eyebrow: "Ready for review",
       headline: `${clientName} has updated content for you.`,
-      body: `The changes you requested have been made. Open your client workspace to review the updated post and approve it or request another revision.`,
-      detailsHtml: infoBox("Client workspace", clientName, "#2478FF"),
+      body: `The changes you requested have been made. Open your marketing workspace to review the updated post and approve it or request another revision.`,
+      detailsHtml: infoBox("Marketing workspace", clientName, "#2478FF"),
       ctaLabel: "Review updated content",
       ctaUrl: clientUrl,
       heroImage: true,
@@ -1382,13 +1221,13 @@ export async function sendCalendarPaymentFailedEmail({
   await sendEmail({
     from: FROM,
     to,
-    subject: "Payment failed — your Content Workspace is offline",
+    subject: "Payment failed — your Marketing Workspace is offline",
     html: emailShell({
-      eyebrow: "Content Workspace · Payment issue",
-      headline: "Your client workspaces need your attention.",
+      eyebrow: "Marketing Workspace · Payment issue",
+      headline: "Your marketing workspaces need your attention.",
       body: `
         Hi ${escapeHtml(firstNameOf(name) ?? "there")},<br /><br />
-        Your recurring Content Workspace payment didn't go through, so the workspaces covered by that subscription are currently offline.
+        Your recurring Marketing Workspace payment didn't go through, so the workspaces covered by that subscription are currently offline.
         <br /><br />
         Your content is not deleted. Resolve the billing issue and pick up where you left off.
       `,
@@ -1402,179 +1241,10 @@ export async function sendCalendarPaymentFailedEmail({
       ctaLabel: "Open billing",
       ctaUrl: `${APP_URL}/dashboard/billing?product=content-workspace#content-workspace-plans`,
       accent: "#F97316",
-      footer: "Billing notice from Showwork Content Workspace.",
+      footer: "Billing notice from Showwork Marketing Workspace.",
     }),
   });
 }
-
-function calendarSubscribeButton(price: string): string {
-  return buttonHtml(`Subscribe — ${price}/month`, `${APP_URL}/dashboard/calendars`);
-}
-
-type ContentWorkspacePlan = "CREATOR" | "STUDIO" | "UNLIMITED";
-
-function contentWorkspacePlanLabel(plan: ContentWorkspacePlan): string {
-  return CONTENT_WORKSPACE_PLANS[plan].name;
-}
-
-function contentWorkspacePlanPrice(plan: ContentWorkspacePlan): string {
-  return `₦${CONTENT_WORKSPACE_PLANS[plan].priceNgnMonthly.toLocaleString("en-NG")}`;
-}
-
-export async function sendCalendarTrial2DaysLeftEmail({
-  to,
-  name,
-  plan,
-}: {
-  to: string;
-  name: string | null;
-  plan: ContentWorkspacePlan;
-}) {
-  const price = contentWorkspacePlanPrice(plan);
-  const planLabel = contentWorkspacePlanLabel(plan);
-
-  await sendEmail({
-    from: FROM,
-    to,
-    subject: "2 days left on your Showwork Content Workspace trial",
-    html: emailShell({
-      eyebrow: "Content Workspace · 2 days left",
-      headline: "Your trial is almost at the finish line.",
-      body: `
-        Hi ${escapeHtml(firstNameOf(name) ?? "there")},<br /><br />
-        You have <strong style="color:#FFFFFF;">2 days left</strong> on your free Content Workspace trial.
-        <br /><br />
-        Keep your client work moving without interruption by choosing your plan before the trial ends.
-      `,
-      detailsHtml: `
-        <div style="padding:18px;background:#F4F8FF;border:1px solid #D8E7FF;border-radius:16px;">
-          <p style="margin:0 0 6px;font-family:Arial,sans-serif;font-size:10px;font-weight:800;letter-spacing:1px;text-transform:uppercase;color:#2478FF;">Your plan</p>
-          <p style="margin:0;font-family:Arial,sans-serif;font-size:20px;font-weight:800;color:#172033;">${planLabel} · ${price}/month</p>
-        </div>
-      `,
-      ctaLabel: `Subscribe — ${price}/month`,
-      ctaUrl: `${APP_URL}/dashboard/calendars`,
-      accent: "#2478FF",
-    }),
-  });
-}
-
-export async function sendCalendarTrialFollowUpEmail({
-  to,
-  name,
-  plan,
-}: {
-  to: string;
-  name: string | null;
-  plan: ContentWorkspacePlan;
-}) {
-  const price = contentWorkspacePlanPrice(plan);
-  const planLabel = contentWorkspacePlanLabel(plan);
-
-  await sendEmail({
-    from: FROM,
-    to,
-    subject: "Your Content Workspace trial ends tomorrow",
-    html: emailShell({
-      eyebrow: "Content Workspace · Tomorrow",
-      headline: "Still thinking about it?",
-      body: `
-        Hi ${escapeHtml(firstNameOf(name) ?? "there")},<br /><br />
-        Your free trial ends tomorrow. If you're getting value from keeping your client content, approvals, conversations, leads and analytics in one place, now is a good time to choose your plan.
-        <br /><br />
-        And if something is holding you back, reply to this email. We'd like to help.
-      `,
-      detailsHtml: `
-        <div style="padding:18px;background:#F6F8FB;border:1px solid #E3E8EF;border-radius:16px;">
-          <p style="margin:0 0 6px;font-family:Arial,sans-serif;font-size:10px;font-weight:800;letter-spacing:1px;text-transform:uppercase;color:#2478FF;">Your plan</p>
-          <p style="margin:0;font-family:Arial,sans-serif;font-size:20px;font-weight:800;color:#172033;">${planLabel} · ${price}/month</p>
-        </div>
-      `,
-      ctaLabel: `Keep my workspace — ${price}/month`,
-      ctaUrl: `${APP_URL}/dashboard/calendars`,
-      accent: "#2478FF",
-    }),
-  });
-}
-
-export async function sendCalendarTrialEndsTodayEmail({
-  to,
-  name,
-  plan,
-}: {
-  to: string;
-  name: string | null;
-  plan: ContentWorkspacePlan;
-}) {
-  const price = contentWorkspacePlanPrice(plan);
-
-  await sendEmail({
-    from: FROM,
-    to,
-    subject: "Your Showwork Content Workspace trial ends today",
-    html: emailShell({
-      eyebrow: "Content Workspace · Ends today",
-      headline: "Today is the last day of your trial.",
-      body: `
-        Hi ${escapeHtml(firstNameOf(name) ?? "there")},<br /><br />
-        Your free Content Workspace trial ends today.
-        <br /><br />
-        Subscribe now and keep your client work accessible without interruption.
-      `,
-      detailsHtml: `
-        <div style="padding:18px;background:#FFF7ED;border:1px solid #FED7AA;border-radius:16px;">
-          <p style="margin:0 0 6px;font-family:Arial,sans-serif;font-size:10px;font-weight:800;letter-spacing:1px;text-transform:uppercase;color:#C2410C;">Starting price</p>
-          <p style="margin:0;font-family:Arial,sans-serif;font-size:20px;font-weight:800;color:#172033;">${price}/month</p>
-        </div>
-      `,
-      ctaLabel: `Subscribe — ${price}/month`,
-      ctaUrl: `${APP_URL}/dashboard/calendars`,
-      accent: "#F97316",
-    }),
-  });
-}
-
-export async function sendCalendarTrialEndedEmail({
-  to,
-  name,
-  plan,
-}: {
-  to: string;
-  name: string | null;
-  plan: ContentWorkspacePlan;
-}) {
-  const price = contentWorkspacePlanPrice(plan);
-  const planLabel = contentWorkspacePlanLabel(plan);
-
-  await sendEmail({
-    from: FROM,
-    to,
-    subject: "Your Showwork Content Workspace trial has ended",
-    html: emailShell({
-      eyebrow: "Content Workspace · Trial ended",
-      headline: "Your work is still here. Your trial has simply ended.",
-      body: `
-        Hi ${escapeHtml(firstNameOf(name) ?? "there")},<br /><br />
-        Your free trial has ended and your Content Workspace access is currently locked until you subscribe.
-        <br /><br />
-        Your content hasn't gone anywhere. Subscribe and everything can continue from where you left off.
-      `,
-      detailsHtml: `
-        <div style="padding:18px;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:16px;">
-          <p style="margin:0 0 6px;font-family:Arial,sans-serif;font-size:10px;font-weight:800;letter-spacing:1px;text-transform:uppercase;color:#667085;">Your plan</p>
-          <p style="margin:0;font-family:Arial,sans-serif;font-size:20px;font-weight:800;color:#172033;">${planLabel} · ${price}/month</p>
-        </div>
-      `,
-      ctaLabel: `Reactivate — ${price}/month`,
-      ctaUrl: `${APP_URL}/dashboard/calendars`,
-      accent: "#F97316",
-    }),
-  });
-}
-
-/* -------------------------------------------------------------------------- */
-/* PARTNER PROGRAM                                                             */
-/* -------------------------------------------------------------------------- */
 
 export async function sendPartnerReferralSignupEmail({
   to,
@@ -1650,9 +1320,9 @@ export async function sendPartnerCommissionEarnedEmail({
 
   const paymentLabel =
     paymentType === "CONTENT_WORKSPACE_SUBSCRIPTION_INITIAL"
-      ? "Content Workspace subscription"
+      ? "Marketing Workspace subscription"
       : paymentType === "CONTENT_WORKSPACE_SUBSCRIPTION_RENEWAL"
-        ? "Content Workspace renewal"
+        ? "Marketing Workspace renewal"
         : paymentType === "SUBSCRIPTION_INITIAL"
           ? "Showwork subscription"
           : paymentType === "SUBSCRIPTION_RENEWAL"
@@ -1847,7 +1517,7 @@ export async function sendPartnerApplicationApprovedEmail({
   await sendEmail({
     from: FROM,
     to,
-    subject: "Your Showwork Partner Program application was approved 🎉",
+    subject: "Your Showwork Partner Program application was approved",
     html: emailShell({
       eyebrow: "Partner Program · Approved",
       headline: "You're officially a Showwork Partner.",
@@ -1924,7 +1594,9 @@ export async function sendPartnerWelcomeEmail({
   name,
   partnerManagerName,
   partnerManagerEmail,
+  terms,
 }: {
+  terms: { commissionPercent: number; commissionMonths: number; discountPercent: number; discountMonths: number };
   to: string;
   name: string | null;
   partnerManagerName: string;
@@ -1935,7 +1607,7 @@ export async function sendPartnerWelcomeEmail({
   await sendEmail({
     from: FROM,
     to,
-    subject: "Welcome to the Showwork Partner Program 🎉",
+    subject: "Welcome to the Showwork Partner Program",
     html: emailShell({
       eyebrow: "Showwork Partner Program",
       headline: "Welcome to the partnership.",
@@ -1957,19 +1629,22 @@ export async function sendPartnerWelcomeEmail({
           </p>
 
           <p style="margin:0 0 11px;font-family:Arial,sans-serif;font-size:14px;line-height:1.7;color:#344054;">
-            <strong>10% commission</strong> on qualifying payments made by each customer you refer.
+            <strong>${terms.commissionPercent}% commission</strong> on qualifying payments made by each customer you refer.
           </p>
 
           <p style="margin:0 0 11px;font-family:Arial,sans-serif;font-size:14px;line-height:1.7;color:#344054;">
-            <strong>12-month commission window</strong> for each referred customer, beginning with their first qualifying payment.
+            <strong>${terms.commissionMonths}-month commission window</strong> for each referred customer, beginning with their first qualifying payment.
           </p>
 
           <p style="margin:0 0 11px;font-family:Arial,sans-serif;font-size:14px;line-height:1.7;color:#344054;">
+            <strong>${terms.discountPercent > 0 ? `${terms.discountPercent}% customer discount for ${terms.discountMonths} months` : "No referral customer discount"}</strong>. Discounts apply to eligible new subscriptions; annual discounts require a whole-year duration. Offers do not stack.
+          </p>
+          <p style="font-family:Arial,sans-serif;font-size:14px;line-height:1.7;color:#344054;">
             <strong>₦5,000 minimum payout</strong> before you can request a payout.
           </p>
 
           <p style="margin:0 0 11px;font-family:Arial,sans-serif;font-size:14px;line-height:1.7;color:#344054;">
-            <strong>1 month complimentary Content Workspace Studio access</strong> has been added to your account.
+            <strong>1 month complimentary Marketing Workspace Studio access</strong> has been added to your account.
           </p>
 
           <p style="margin:0;font-family:Arial,sans-serif;font-size:14px;line-height:1.7;color:#344054;">
@@ -1993,8 +1668,7 @@ export async function sendPartnerWelcomeEmail({
 
         <div style="margin-top:18px;padding:16px 18px;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:14px;">
           <p style="margin:0;font-family:Arial,sans-serif;font-size:13px;line-height:1.7;color:#475467;">
-            Your Partnership Agreement is attached to this email for your records.
-            Please review it carefully and keep a copy for your records.
+            Your agreed commission and referral discount terms are recorded above and in your Partner Dashboard. Keep this email for your records.
           </p>
         </div>
       `,
@@ -2005,24 +1679,10 @@ export async function sendPartnerWelcomeEmail({
       footer:
         "We're looking forward to growing with you. Reply to this email if you need anything.",
     }),
-       attachments: [
-  {
-    filename: "Showwork_Partner_Program_Agreement.pdf",
-    path: `${APP_URL}/pdfs/Showwork_Partner_Program_Agreement.pdf`,
-  },
-],
+
   });
 }
 
-
-export async function sendInboxHandoffEmail({ to, calendarId, conversationId, notificationId }: { to: string; calendarId: string; conversationId: string; notificationId: string }) {
-  const url = `${APP_URL}/dashboard/calendars/${encodeURIComponent(calendarId)}?view=inbox&conversation=${encodeURIComponent(conversationId)}`;
-  await sendEmail({ from: FROM, to, subject: "A conversation needs your team · Showwork", html: emailShell({
-    eyebrow: "Inbox · Human handoff", headline: "Your team is needed.",
-    body: "An inbox conversation needs a person. Automatic replies are paused until your team explicitly resumes them. Open Showwork to review the reason and continue the conversation. Customer messages and sensitive details are kept out of this email.",
-    ctaLabel: "Open conversation", ctaUrl: url,
-  }) }, `inbox-handoff-${notificationId}`);
-}
 
 export type BillingBenefitEmail = {
   to: string; name: string | null; title: string; event: "GRANTED" | "STOPPED";
@@ -2037,7 +1697,7 @@ export async function sendBillingBenefitEmail(input: BillingBenefitEmail, idempo
   const date = (value: string) => new Date(value).toLocaleDateString("en-GB", { timeZone: "Africa/Lagos", day: "numeric", month: "long", year: "numeric" });
   const products = [
     ...(input.product !== "CONTENT_WORKSPACE" ? [`Project Delivery · ${input.deliveryTier ? deliveryNames[input.deliveryTier] : "all eligible paid plans"}`] : []),
-    ...(input.product !== "DELIVERY" ? [`Content Workspace · ${input.workspacePlan ? CONTENT_WORKSPACE_PLANS[input.workspacePlan as keyof typeof CONTENT_WORKSPACE_PLANS].name : "all eligible paid plans"}`] : []),
+    ...(input.product !== "DELIVERY" ? [input.workspacePlan === "ENGAGE" ? "Showwork Engage" : `Marketing Workspace · ${input.workspacePlan ? CONTENT_WORKSPACE_PLANS[input.workspacePlan as keyof typeof CONTENT_WORKSPACE_PLANS].name : "all eligible paid plans"}`] : []),
   ];
   const terms = stopped
     ? (free ? "This complimentary grant has ended. Any other active benefits and paid subscriptions remain available according to their terms." : "This offer is no longer available for new activation. Discounts already activated keep their agreed terms.")
@@ -2053,4 +1713,149 @@ export async function sendBillingBenefitEmail(input: BillingBenefitEmail, idempo
     }),
   }, idempotencyKey);
   return result?.id ?? null;
+}
+
+
+export type ShowworkDemoBooking = {
+  fullName: string;
+  email: string;
+  company: string;
+  teamSize: string;
+  interest: string;
+  preferredDate: string;
+  preferredTime: string;
+  timezone: string;
+};
+
+export async function sendDemoBookingNotificationEmail(
+  booking: ShowworkDemoBooking
+) {
+  const {
+    fullName,
+    email,
+    company,
+    teamSize,
+    interest,
+    preferredDate,
+    preferredTime,
+    timezone,
+  } = booking;
+
+  await sendEmail({
+    from: FROM,
+    to: "hello@useshowwork.com",
+    replyTo: email,
+    subject: `New Showwork demo request — ${company}`,
+    html: emailShell({
+      eyebrow: "Showwork · Demo request",
+      headline: "Someone wants to see Showwork in action.",
+      body:
+        "A new demo request has arrived. Review the details below and confirm a suitable meeting time with the prospective customer.",
+      accent: "#155FC7",
+      detailsHtml: `
+        ${infoBox("Full name", fullName)}
+        <div style="height:10px"></div>
+        ${infoBox("Work email", email)}
+        <div style="height:10px"></div>
+        ${infoBox("Company / Business", company)}
+        <div style="height:10px"></div>
+        ${infoBox("Team size", teamSize)}
+        <div style="height:10px"></div>
+        ${infoBox("Interested in", interest)}
+        <div style="height:10px"></div>
+        ${infoBox("Preferred date", preferredDate)}
+        <div style="height:10px"></div>
+        ${infoBox(
+          "Preferred time",
+          `${preferredTime} (${timezone})`
+        )}
+        <div style="margin-top:18px;padding:16px;background:#F0F6FF;border-radius:12px;color:#344054;font-family:Arial,sans-serif;font-size:13px;line-height:1.6">
+          This is a requested appointment time, not a confirmed booking.
+          Check availability and send the meeting details to the customer.
+        </div>
+      `,
+      footer:
+        "Reply directly to this email to contact the prospective customer.",
+    }),
+  });
+}
+
+export async function sendDemoBookingAcknowledgementEmail(
+  booking: ShowworkDemoBooking
+) {
+  await sendEmail({
+    from: FROM,
+    to: booking.email,
+    subject: "We've received your Showwork demo request",
+    html: emailShell({
+      eyebrow: "Showwork · Book a demo",
+      headline: "You're one step closer to better teamwork.",
+      body: `
+        Hi ${escapeHtml(firstNameOf(booking.fullName) ?? "there")},
+        <br /><br />
+        Thanks for your interest in Showwork.
+        We've received your demo request and we're excited
+        to show you how everything works together.
+        <br /><br />
+        Our team will review your preferred time and send
+        you a confirmation with the meeting details.
+      `,
+      accent: "#155FC7",
+      detailsHtml: `
+        ${infoBox("Your company", booking.company)}
+        <div style="height:10px"></div>
+        ${infoBox("What you'll explore", booking.interest)}
+        <div style="height:10px"></div>
+        ${infoBox("Requested date", booking.preferredDate)}
+        <div style="height:10px"></div>
+        ${infoBox(
+          "Requested time",
+          `${booking.preferredTime} (${booking.timezone})`
+        )}
+        <div style="margin-top:18px;padding:16px;background:#F0F6FF;border-radius:12px;font-family:Arial,sans-serif;font-size:13px;line-height:1.6;color:#344054">
+          Your meeting is not yet confirmed.
+          We'll email you once the time and joining details are finalised.
+        </div>
+      `,
+      footer:
+        "A quick, personalised walkthrough of Showwork. No commitment required.",
+    }),
+  });
+}
+
+export async function sendInternalReviewEmail(input: {to:string;calendarId:string;postId:string;version:number;action:string;note:string|null;feedbackId?:string}, transport?: NonNullable<ReturnType<typeof nativeApplicationContext>>["notify"]) {
+  const title = input.action === 'approve' ? 'Content approved internally' : input.action === 'request_changes' ? 'Internal changes requested' : input.action === 'reopen' ? 'Content returned to internal review' : 'New internal feedback';
+  const url = `${APP_URL}/dashboard/calendars/${encodeURIComponent(input.calendarId)}?view=content&post=${encodeURIComponent(input.postId)}${input.feedbackId ? "&review=team" : ""}`;
+  await sendEmail({from:FROM,to:input.to,subject:`${title} · Showwork`,html:emailShell({
+    eyebrow:'Your content workflow',headline:title,
+    body:input.feedbackId ? 'A teammate left feedback on this post. Open the conversation to read it and reply.' : input.action==='approve'?'This post is ready for client approval. Open it to see the approved creative and share it for review.' : input.action === 'request_changes' ? 'The team requested edits. Update the post and return it to internal review before sharing it with the client.' : 'There’s an update to the internal review. Open the post to see its status and next steps.',
+    detailsHtml:input.note?`<div style="padding:18px;border-radius:12px;background:#EFF6FF;color:#1E3A8A;line-height:1.6"><strong>Private team feedback</strong><p style="white-space:pre-wrap">${escapeHtml(input.note)}</p></div>`:undefined,
+    ctaLabel:input.feedbackId ? 'Open team feedback' : 'Open content & workflow',ctaUrl:url,
+  })},`review-${input.postId}-${input.feedbackId ?? input.version}-${createHash('sha256').update(input.to).digest('hex').slice(0,24)}`,transport);
+}
+
+export async function sendWorkspaceWorkflowEmail(input: {
+  to: string;
+  calendarId: string;
+  postId?: string;
+  eventKey: string;
+  title: string;
+  message: string;
+  details: Array<[string, string]>;
+}, transport?: NonNullable<ReturnType<typeof nativeApplicationContext>>["notify"]) {
+  const calendarUrl = `${APP_URL}/dashboard/calendars/${encodeURIComponent(input.calendarId)}`;
+  const key = createHash("sha256").update(JSON.stringify([input.calendarId, input.eventKey, input.to])).digest("hex");
+  await sendEmail({
+    from: FROM,
+    to: input.to,
+    subject: `${input.title} · Showwork`,
+    html: emailShell({
+      eyebrow: "Your content workflow",
+      headline: input.title,
+      body: escapeHtml(input.message),
+      detailsHtml: input.details.map(([label, value]) => infoBox(label, value, "#155fc7")).join(""),
+      ctaLabel: input.postId ? "Open post" : "Open content calendar",
+      ctaUrl: input.postId ? `${calendarUrl}?view=content&post=${encodeURIComponent(input.postId)}` : `${calendarUrl}?view=content`,
+    }),
+  }, `workspace-workflow-${key}`, transport);
 }

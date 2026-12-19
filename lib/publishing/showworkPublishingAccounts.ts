@@ -1,3 +1,4 @@
+import { refreshWindowMs } from "../channelRefresh";
 /** Shared native account refresh for application and VPS worker. No IO on import. */
 import type {OwnershipDatabase} from './ownership';
 import type {PublicationTarget} from './externalAuthorization';
@@ -27,12 +28,12 @@ export function createShowworkPublishingAccounts(input:{database:OwnershipDataba
   if(options?.reconciliation){
    const history=await input.database.transaction(async tx=>(await tx.query(`SELECT s.*,b."currentVersion",currentv."providerAccountId" AS "currentAccountId",currentv."connectionId" AS "currentConnectionId" FROM "PublishingAccountVersion" v JOIN "SocialConnection" s ON s.id=v."connectionId" JOIN "PublishingAccountBinding" b ON b.id=v."bindingId" JOIN "PublishingAccountVersion" currentv ON currentv."bindingId"=b.id AND currentv.version=b."currentVersion" JOIN "PublishingSendCapability" c ON c."jobId"=$1 AND c.state='CONSUMED' WHERE v."bindingId"=$2 AND v.version=$3 AND s.id=$4 AND s."platformAccountId"=$5 AND s.platform=$6 AND s.status='CONNECTED' AND c."intentId"=$7 AND c.revision=$8 AND c.generation=$9 AND c."contentHash"=$10`,[target.jobId,target.accountBindingId,target.accountVersion,target.connectionId,target.providerAccountId,target.platform,target.intentId,target.revision,target.generation,target.contentHash])).rows[0]);
    if(!history?.accessToken)throw Error('HISTORICAL_ACCOUNT_UNAVAILABLE');
-   if(!history.accessTokenExpiresAt||history.accessTokenExpiresAt.getTime()>Date.now()+60000)return {maySend:false};
+   if(!history.accessTokenExpiresAt||history.accessTokenExpiresAt.getTime()>Date.now() + refreshWindowMs(target.platform))return {maySend:false};
    if(history.currentAccountId!==target.providerAccountId||history.currentConnectionId!==target.connectionId)throw Error('RECONNECT_HISTORICAL_ACCOUNT_FOR_RECONCILIATION');
    return refresh.refresh({...target,accountVersion:history.currentVersion});
   }
   const connection=await input.database.transaction(async tx=>(await tx.query(`SELECT s.* FROM "PublishingAccountBinding" b JOIN "PublishingAccountVersion" v ON v."bindingId"=b.id AND v.version=b."currentVersion" JOIN "SocialConnection" s ON s.id=v."connectionId" WHERE b.id=$1 AND b."currentVersion"=$2 AND b.state='CONNECTED' AND s.id=$3 AND s.status='CONNECTED' AND s."platformAccountId"=$4`,[target.accountBindingId,target.accountVersion,target.connectionId,target.providerAccountId])).rows[0]);if(!connection?.accessToken)throw Error('ACCOUNT_DISCONNECTED');
-  if(!connection.accessTokenExpiresAt||connection.accessTokenExpiresAt.getTime()>Date.now()+60000)return {maySend:false};
+  if(!connection.accessTokenExpiresAt||connection.accessTokenExpiresAt.getTime()>Date.now() + refreshWindowMs(target.platform))return {maySend:false};
   if(connection.refreshTokenExpiresAt&&connection.refreshTokenExpiresAt<=new Date())throw Error('RECONNECT_REQUIRED');return refresh.refresh(target);
  }
  /** Reporting and inbox callers reuse rotation fencing without obtaining a job,

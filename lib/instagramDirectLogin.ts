@@ -1,4 +1,4 @@
-import { metaCommentScopes } from "@/lib/metaCommentScopes";
+import { metaCommentScopes } from "@/lib/metaCommentPolicy";
 import { INSTAGRAM_LOGIN_SCOPES } from "@/lib/instagramLoginScopes";
 import { appUrl } from "@/lib/url";
 

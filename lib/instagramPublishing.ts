@@ -7,7 +7,7 @@ import {
   usesInstagramLogin,
   hasInstagramScope,
 } from "@/lib/instagramLoginScopes";
-import { buildCaption } from "@/lib/publishing/state";
+import { buildCaption, instagramPlan } from "@/lib/publishing/state";
 import {
   publishingIntegrationInstalled,
   invokePublishingEntrypoint,
@@ -169,9 +169,11 @@ export function createInstagramPublisher(
     try {
       let mediaId: string;
 
-      if (post.assets.length === 1) {
+      const {items,fields}=instagramPlan(post.instagramOptions,post.assets,post.assets.map(a=>publicUrlFor(a.fileKey)));
+      const options=Object.fromEntries(Object.entries(fields).map(([key,value])=>[key,Array.isArray(value)?JSON.stringify(value):String(value)]));
+      if (items.length === 1) {
         // Single image or video.
-        const asset = post.assets[0];
+        const asset = items[0].asset;
         const isVideo = asset.mediaType === "VIDEO";
         const containerId = await createMediaContainer({
           igUserId: instagramAccountId,
@@ -180,6 +182,7 @@ export function createInstagramPublisher(
           imageUrl: isVideo ? undefined : publicUrlFor(asset.fileKey),
           videoUrl: isVideo ? publicUrlFor(asset.fileKey) : undefined,
           caption,
+          options,
         });
         await waitForContainerReady(
           containerId,
@@ -225,6 +228,7 @@ export function createInstagramPublisher(
           ...(direct ? { direct } : {}),
           childContainerIds,
           caption,
+          options,
         });
         await waitForContainerReady(
           carouselContainerId,

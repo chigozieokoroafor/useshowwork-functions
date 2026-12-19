@@ -85,6 +85,7 @@ export async function getCalendarReportingData(
             comments: true,
             shares: true,
             saves: true,
+            ...(advancedAccess && includeSyncErrors ? {checkpoints:true}:{}),
             metricsUpdatedAt: true,
           },
         },
@@ -188,6 +189,7 @@ export async function getCalendarReportingData(
     facebookPageActivityError = includeSyncErrors ? facebookConnection.lastSyncError : null;
   }
 
+  const linkedPosts=new Set(posts.filter(p=>p.connection && p.platformPostId && p.status==="PUBLISHED").map(p=>p.connection!.id+":"+p.platformPostId));
   const accountPosts = connections.flatMap((connection) => connection.accountPosts.filter(post => post.publishedAt >= start).map((post) => ({
     id: `${connection.id}:${post.platformPostId}`,
     connectionId: connection.id,
@@ -208,6 +210,7 @@ export async function getCalendarReportingData(
     metricsUpdatedAt: post.metricsUpdatedAt?.toISOString() ?? null,
     accountName: connection.accountName,
     username: connection.username,
+    ...(advancedAccess && includeSyncErrors ? {checkpoints:post.checkpoints,linked:linkedPosts.has(connection.id+":"+post.platformPostId)}:{}),
     source: "PLATFORM" as const,
   })));
   accountPosts.sort((a, b) => b.publishedAt.localeCompare(a.publishedAt));
@@ -250,7 +253,7 @@ export async function getCalendarReportingData(
   const comparisonAccounts = connections.map(connection => {
     const merged = new Map(connection.accountPosts.map(post => [post.platformPostId, post]));
     for (const post of accountPosts.filter(post => post.connectionId === connection.id)) {
-      merged.set(post.platformPostId, { ...merged.get(post.platformPostId), ...post, publishedAt: new Date(post.publishedAt), metricsUpdatedAt: post.metricsUpdatedAt ? new Date(post.metricsUpdatedAt) : null });
+      merged.set(post.platformPostId, { ...merged.get(post.platformPostId), ...post, checkpoints: post.checkpoints ?? null, publishedAt: new Date(post.publishedAt), metricsUpdatedAt: post.metricsUpdatedAt ? new Date(post.metricsUpdatedAt) : null });
     }
     return { ...connection, accountPosts: [...merged.values()] };
   });

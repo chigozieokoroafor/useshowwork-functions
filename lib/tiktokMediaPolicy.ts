@@ -35,10 +35,19 @@ export async function convertTikTokImage(input: Buffer): Promise<Buffer> {
   const rotated = (metadata.orientation || 1) >= 5;
   const width = rotated ? metadata.height : metadata.width;
   const height = rotated ? metadata.width : metadata.height;
+  // Keep clean, compliant JPEG pixels intact. Fall back to the existing
+  // orientation/metadata stripping path for application markers or comments.
+  if (metadata.format === "jpeg" && metadata.space === "srgb" && width && height &&
+      Math.max(width,height)<=1920 && Math.min(width,height)<=1080 && input.length<=20*1024**2 &&
+      !metadata.hasProfile && !metadata.orientation && input.indexOf(Buffer.from([255,217]))===input.length-2 &&
+      !/\xff[\xe0-\xef\xfe]/.test(input.toString("latin1"))) {
+    await image.clone().raw().toBuffer();
+    return input;
+  }
   const landscape = (width || 0) > (height || 0);
   return image.rotate().flatten({ background: "#ffffff" })
     .resize({ width: landscape ? 1920 : 1080, height: landscape ? 1080 : 1920, fit: "inside", withoutEnlargement: true })
-    .jpeg({ quality: 90, mozjpeg: true }).toBuffer();
+    .jpeg({ quality: 93, chromaSubsampling: "4:4:4", mozjpeg: true }).toBuffer();
 }
 
 export async function prepareTikTokImage(input: Buffer, filename = "") {
@@ -78,13 +87,13 @@ export function validateTikTokSourceVideo(probe: MediaProbe, size: number, maxDu
   if (size > 4 * 1024 ** 3) throw new Error("TikTok videos must be 4 GB or smaller.");
 }
 
-export function tikTokConversionArgs(url: string, output: string, probe: MediaProbe) {
+export function tikTokConversionArgs(source: string, output: string, probe: MediaProbe) {
   const stream = probe.streams?.find(s => s.codec_type === "video");
   const [n, d = "1"] = (stream?.avg_frame_rate || "30/1").split("/");
   const sourceFps = Number(n) / Number(d);
   const fps = Number.isFinite(sourceFps) && sourceFps >= 23 && sourceFps <= 60 ? sourceFps : 30;
-  return ["-v", "error", "-nostdin", "-rw_timeout", "15000000", "-protocol_whitelist", "https,http,tls,tcp", "-format_whitelist", VIDEO_FORMATS,
-    "-i", url, "-map", "0:v:0", "-map", "0:a:0?", "-vf", `scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,pad=max(360\\,iw):max(360\\,ih):(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps},format=yuv420p`,
+  return ["-v", "error", "-nostdin", "-protocol_whitelist", "file,pipe", "-format_whitelist", VIDEO_FORMATS,
+    "-i", source, "-map", "0:v:0", "-map", "0:a:0?", "-vf", `scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,pad=max(360\\,iw):max(360\\,ih):(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps},format=yuv420p`,
     "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-threads", "2", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
     // Bound temporary disk use. Duration comparison below rejects truncation.
     "-fs", String(450 * 1024 ** 2), output];

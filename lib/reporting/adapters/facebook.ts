@@ -40,7 +40,7 @@ async function graphGet<T>(path: string, token: string, params: Record<string, s
     const detail = (apiError?.message || `Facebook Graph API request failed (${response.status}).`)
       .split(token).join("[redacted]")
       .replace(/([?&](?:access_token|input_token|appsecret_proof)=)[^&\s]+/gi, "$1[redacted]");
-    if (apiError?.code === 190) throw new Error(`Facebook Page connection needs renewal: ${detail}`);
+    if (apiError?.code === 190) throw Object.assign(new Error(`Facebook Page connection needs renewal: ${detail}`), { metaCode: 190 });
     if (apiError?.code === 4 || apiError?.code === 17 || apiError?.code === 32 || apiError?.code === 613 || response.status === 429) {
       throw new Error("Facebook temporarily rate-limited reporting. Wait a few minutes, then refresh.");
     }

@@ -23,7 +23,7 @@ async function apiGet<T>(path: string, token: string): Promise<T> {
   if (!response.ok || data.error?.code !== "ok") {
     const code = data.error?.code;
     if (code === "scope_not_authorized") throw new Error("TikTok reporting permission is missing. Reconnect TikTok and grant profile statistics and video access.");
-    if (response.status === 401 || code === "access_token_invalid" || code === "access_token_expired") throw new Error("TikTok access expired. Reconnect TikTok to renew analytics access.");
+    if (response.status === 401 || code === "access_token_invalid" || code === "access_token_expired") throw Object.assign(new Error("TikTok access expired. Reconnect TikTok to renew analytics access."), { tokenRejected: true });
     if (response.status === 429 || code === "rate_limit_exceeded") throw new Error("TikTok analytics rate limit reached. Try syncing again later.");
     throw new Error(`TikTok reporting request failed (${response.status}). Try syncing again later.`);
   }
@@ -46,7 +46,7 @@ async function apiPost<T>(path: string, token: string, body: unknown): Promise<T
   if (!response.ok || data.error?.code !== "ok") {
     const code = data.error?.code;
     if (code === "scope_not_authorized") throw new Error("TikTok reporting permission is missing. Reconnect TikTok and grant profile statistics and video access.");
-    if (response.status === 401 || code === "access_token_invalid" || code === "access_token_expired") throw new Error("TikTok access expired. Reconnect TikTok to renew analytics access.");
+    if (response.status === 401 || code === "access_token_invalid" || code === "access_token_expired") throw Object.assign(new Error("TikTok access expired. Reconnect TikTok to renew analytics access."), { tokenRejected: true });
     if (response.status === 429 || code === "rate_limit_exceeded") throw new Error("TikTok analytics rate limit reached. Try syncing again later.");
     throw new Error(`TikTok reporting request failed (${response.status}). Try syncing again later.`);
   }

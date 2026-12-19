@@ -4,9 +4,7 @@ import { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 import {
   CONTENT_WORKSPACE_PLANS,
-  ENGAGE_TRIAL_AI_REPLY_LIMIT,
-  WORKSPACE_TRIAL_AI_CREDITS_LIMIT,
-  getTrialAiCreditCost,
+  WORKSPACE_TRIAL_AI_CREDIT_LIMIT,
   planIncludesWorkspaceFeature,
   type ContentWorkspaceFeature,
   type ContentWorkspacePlan,
@@ -74,13 +72,9 @@ export interface ContentWorkspaceUsage {
   aiRegenerationsRemaining: number;
 
   cycleStart: Date | null;
-  trialAiCreditsUsed?: number;
-  trialAiCreditsLimit?: number;
-  trialAiCreditsRemaining?: number;
-  isTrial?: boolean;
 }
 
-import {isContentWorkspaceTrialActive,isComplimentaryAccessActive,canAccessContentWorkspace,getContentWorkspacePlan,canUseContentWorkspaceFeature,currentAiCycleStart,validateCanonicalWorkspaceUsage} from "./contentWorkspacePolicy";
+import {isFreeWorkspaceTrial,getWorkspaceAiPlan,isContentWorkspaceTrialActive,isComplimentaryAccessActive,canAccessContentWorkspace,getContentWorkspacePlan,canUseContentWorkspaceFeature,currentAiCycleStart,validateCanonicalWorkspaceUsage} from "./contentWorkspacePolicy";
 export {isContentWorkspaceTrialActive,isComplimentaryAccessActive,canAccessContentWorkspace,getContentWorkspacePlan,canUseContentWorkspaceFeature,currentAiCycleStart,validateCanonicalWorkspaceUsage} from "./contentWorkspacePolicy";
 
 /**
@@ -115,10 +109,10 @@ export async function getCollaboratorCount(
 /**
  * Ensures the creator has a usage row.
  */
-export async function getOrCreateContentWorkspaceUsage(creatorId: string, engageTrial = false) {
+export async function getOrCreateContentWorkspaceUsage(creatorId: string, skipCycleReset = false, database: Prisma.TransactionClient = db) {
   let usage;
   try {
-    usage = await db.contentWorkspaceUsage.upsert({
+    usage = await database.contentWorkspaceUsage.upsert({
       where: {
         creatorId,
       },
@@ -137,20 +131,20 @@ export async function getOrCreateContentWorkspaceUsage(creatorId: string, engage
       (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") ||
       (typeof err === "object" && err !== null && "code" in err && (err as { code?: unknown }).code === "P2002")
     ) {
-      usage = await db.contentWorkspaceUsage.findUniqueOrThrow({ where: { creatorId } });
+      usage = await database.contentWorkspaceUsage.findUniqueOrThrow({ where: { creatorId } });
     } else {
       throw err;
     }
   }
-  if (engageTrial) return usage;
+  if (skipCycleReset) return usage;
   const cycleStart = currentAiCycleStart(usage.cycleStart);
   if (cycleStart.getTime() !== usage.cycleStart.getTime()) {
     // Compare-and-swap avoids resetting a quota twice during concurrent requests.
-    await db.contentWorkspaceUsage.updateMany({
+    await database.contentWorkspaceUsage.updateMany({
       where: { creatorId, cycleStart: usage.cycleStart },
       data: { cycleStart, aiGenerationsUsed: 0, aiRegenerationsUsed: 0 },
     });
-    return db.contentWorkspaceUsage.findUniqueOrThrow({ where: { creatorId } });
+    return database.contentWorkspaceUsage.findUniqueOrThrow({ where: { creatorId } });
   }
   return usage;
 }
@@ -193,18 +187,19 @@ export async function getContentWorkspaceUsage(
   }
 
   const entitlements = CONTENT_WORKSPACE_PLANS[plan];
-  const isTrial = (isContentWorkspaceTrialActive(account) || account.contentWorkspaceBillingStatus === "TRIAL") && !isComplimentaryAccessActive(account);
-  const engageTrial = plan === "ENGAGE" && account.contentWorkspaceBillingStatus === "TRIAL";
-  const aiGenerationLimit = isTrial
-    ? (engageTrial ? ENGAGE_TRIAL_AI_REPLY_LIMIT : WORKSPACE_TRIAL_AI_CREDITS_LIMIT)
-    : entitlements.aiGenerations;
+  const freeTrial = isFreeWorkspaceTrial(account);
+  const aiEntitlements = CONTENT_WORKSPACE_PLANS[getWorkspaceAiPlan(account) ?? plan];
+  const aiGenerationLimit = freeTrial ? WORKSPACE_TRIAL_AI_CREDIT_LIMIT : aiEntitlements.aiGenerations;
+  const aiRegenerationLimit = freeTrial ? WORKSPACE_TRIAL_AI_CREDIT_LIMIT : aiEntitlements.aiRegenerations;
 
   const [workspaceCount, collaboratorCount, usage] = await Promise.all([
     getActiveWorkspaceCount(account.id),
     getCollaboratorCount(account.id),
-    getOrCreateContentWorkspaceUsage(account.id, engageTrial),
+    getOrCreateContentWorkspaceUsage(account.id, freeTrial),
   ]);
 
+  const aiGenerationsUsed = freeTrial ? usage.trialAiCreditsUsed : usage.aiGenerationsUsed;
+  const aiRegenerationsUsed = freeTrial ? 0 : usage.aiRegenerationsUsed;
   const storageBytes = Number(usage.storageBytes);
   const storageReservedBytes = Number(usage.storageReservedBytes);
   const storageLimitBytes = entitlements.storageBytes;
@@ -215,7 +210,7 @@ export async function getContentWorkspaceUsage(
     hasAccess: canAccessContentWorkspace(account),
 
     activeWorkspaces: workspaceCount,
-    workspaceLimit: entitlements.activeWorkspaces,
+    workspaceLimit: freeTrial ? 1 : entitlements.activeWorkspaces,
 
     collaborators: collaboratorCount,
     collaboratorLimit: entitlements.collaborators,
@@ -229,22 +224,18 @@ export async function getContentWorkspaceUsage(
       storageLimitBytes - storageBytes - storageReservedBytes
     ),
 
-    aiGenerationsUsed: isTrial && !engageTrial ? usage.trialAiCreditsUsed : usage.aiGenerationsUsed,
+    aiGenerationsUsed,
     aiGenerationLimit,
     aiGenerationsRemaining: Math.max(
       0,
-      aiGenerationLimit - (isTrial && !engageTrial ? usage.trialAiCreditsUsed : usage.aiGenerationsUsed)
+      aiGenerationLimit - aiGenerationsUsed
     ),
-    trialAiCreditsUsed: usage.trialAiCreditsUsed,
-    trialAiCreditsLimit: WORKSPACE_TRIAL_AI_CREDITS_LIMIT,
-    trialAiCreditsRemaining: Math.max(0, WORKSPACE_TRIAL_AI_CREDITS_LIMIT - usage.trialAiCreditsUsed),
-    isTrial,
 
-    aiRegenerationsUsed: usage.aiRegenerationsUsed,
-    aiRegenerationLimit: entitlements.aiRegenerations,
+    aiRegenerationsUsed,
+    aiRegenerationLimit,
     aiRegenerationsRemaining: Math.max(
       0,
-      Math.min(entitlements.aiRegenerations - usage.aiRegenerationsUsed, aiGenerationLimit - usage.aiGenerationsUsed)
+      Math.min(aiRegenerationLimit - aiRegenerationsUsed, aiGenerationLimit - aiGenerationsUsed)
     ),
 
     cycleStart: usage.cycleStart,
@@ -288,7 +279,7 @@ export async function canCreateContentWorkspace(
   ) {
     return {
       allowed: false,
-      reason: `Your ${usage.plan} plan allows up to ${
+      reason: isFreeWorkspaceTrial(account) ? "Your free trial includes one active workspace. Subscribe to add another." : `Your ${usage.plan} plan allows up to ${
         usage.workspaceLimit
       } active Marketing Workspace${
         usage.workspaceLimit === 1 ? "" : "s"
@@ -325,7 +316,7 @@ export async function canAddContentWorkspaceCollaborator(
   if (usage.collaborators >= usage.collaboratorLimit) {
     return {
       allowed: false,
-      reason: `Your ${usage.plan} plan allows up to ${usage.collaboratorLimit} collaborators. Upgrade to increase your allowance.`,
+      reason: isFreeWorkspaceTrial(account) ? "Your free trial includes one active workspace. Subscribe to add another." : `Your ${usage.plan} plan allows up to ${usage.collaboratorLimit} collaborators. Upgrade to increase your allowance.`,
       usage,
     };
   }
@@ -849,246 +840,87 @@ export async function releaseContentWorkspaceStorage(
   });
 }
 
-/**
- * Atomically consumes one AI generation.
- */
-export async function consumeAiGeneration(
-  creatorId: string,
-  creditCost = 1
-): Promise<{
-  allowed: boolean;
-  used: number;
-  limit: number;
-  remaining: number;
-  engageTrial?: boolean;
-  isTrial?: boolean;
-}> {
-  const creator = await db.creator.findUnique({
-    where: { id: creatorId },
-    select: {
-      contentWorkspacePlan: true,
-      contentWorkspaceBillingStatus: true,
-      contentWorkspaceTrialEndsAt: true,
-      ...complimentaryAccessSelect,
-      isComped: true,
-      compedUntil: true,
-    },
-  });
-
-  if (!creator) {
-    return {
-      allowed: false,
-      used: 0,
-      limit: 0,
-      remaining: 0,
-    };
-  }
-
-  const plan = getContentWorkspacePlan(creator);
-
-  if (!plan || !canAccessContentWorkspace(creator)) {
-    return {
-      allowed: false,
-      used: 0,
-      limit: 0,
-      remaining: 0,
-    };
-  }
-
-  const isTrial = (isContentWorkspaceTrialActive(creator) || creator.contentWorkspaceBillingStatus === "TRIAL") && !isComplimentaryAccessActive(creator);
-  const engageTrial = plan === "ENGAGE" && creator.contentWorkspaceBillingStatus === "TRIAL";
-  const cost = Math.max(1, creditCost);
-
-  // 10-credit limit for Showwork's 3-day free trial.
-  // A single draft costs 1 credit, and a short content plan costs 3.
-  if (isTrial && !engageTrial) {
-    const limit = WORKSPACE_TRIAL_AI_CREDITS_LIMIT;
-    const usage = await getOrCreateContentWorkspaceUsage(creatorId, false);
-
-    if (usage.trialAiCreditsUsed + cost > limit) {
-      return {
-        allowed: false,
-        isTrial: true,
-        used: usage.trialAiCreditsUsed,
-        limit,
-        remaining: Math.max(0, limit - usage.trialAiCreditsUsed),
-      };
-    }
-
-    const consumed = await db.contentWorkspaceUsage.updateMany({
-      where: {
-        creatorId,
-        trialAiCreditsUsed: { lte: limit - cost },
-      },
-      data: {
-        trialAiCreditsUsed: { increment: cost },
-        aiGenerationsUsed: { increment: cost },
-      },
-    });
-
-    const updated = await db.contentWorkspaceUsage.findUniqueOrThrow({ where: { creatorId } });
-    return {
-      allowed: consumed.count === 1,
-      isTrial: true,
-      used: updated.trialAiCreditsUsed,
-      limit,
-      remaining: Math.max(0, limit - updated.trialAiCreditsUsed),
-    };
-  }
-
-  const limit = engageTrial ? ENGAGE_TRIAL_AI_REPLY_LIMIT : CONTENT_WORKSPACE_PLANS[plan].aiGenerations;
-  // Both inbox paths charge the same counter. A trial never rolls over mid-trial.
-  const usage = await getOrCreateContentWorkspaceUsage(creatorId, engageTrial);
-
-  if (usage.aiGenerationsUsed + cost > limit) {
-    return {
-      allowed: false,
-      engageTrial,
-      isTrial: false,
-      used: usage.aiGenerationsUsed,
-      limit,
-      remaining: Math.max(0, limit - usage.aiGenerationsUsed),
-    };
-  }
-
-  const consumed = await db.contentWorkspaceUsage.updateMany({
-    where: { creatorId, cycleStart: usage.cycleStart, aiGenerationsUsed: { lte: limit - cost } },
-    data: { aiGenerationsUsed: { increment: cost } },
-  });
-  const updated = await db.contentWorkspaceUsage.findUniqueOrThrow({ where: { creatorId } });
-  return {
-    allowed: consumed.count === 1,
-    engageTrial,
-    isTrial: false,
-    used: updated.aiGenerationsUsed,
-    limit,
-    remaining: Math.max(0, limit - updated.aiGenerationsUsed),
-  };
-}
-
-export async function refundAiGeneration(creatorId: string, creditCost = 1) {
-  const creator = await db.creator.findUnique({
-    where: { id: creatorId },
-    select: {
-      contentWorkspaceBillingStatus: true,
-      contentWorkspaceTrialEndsAt: true,
-      ...complimentaryAccessSelect,
-      isComped: true,
-      compedUntil: true,
-    },
-  });
-  if (!creator) return;
-  const cost = Math.max(1, creditCost);
-  const isTrial = (isContentWorkspaceTrialActive(creator) || creator.contentWorkspaceBillingStatus === "TRIAL") && !isComplimentaryAccessActive(creator);
-  if (isTrial) {
-    await db.contentWorkspaceUsage.updateMany({
-      where: { creatorId, trialAiCreditsUsed: { gte: cost } },
-      data: {
-        trialAiCreditsUsed: { decrement: cost },
-        aiGenerationsUsed: { decrement: cost },
-      },
-    });
-  } else {
-    await db.contentWorkspaceUsage.updateMany({
-      where: { creatorId, aiGenerationsUsed: { gte: cost } },
-      data: { aiGenerationsUsed: { decrement: cost } },
-    });
-  }
-}
-
-export async function resetPaidContentWorkspaceAllowance(creatorId: string) {
-  await db.contentWorkspaceUsage.upsert({
-    where: { creatorId },
-    create: {
-      creatorId,
-      cycleStart: new Date(),
-      storageBytes: 0,
-      storageReservedBytes: 0,
-      aiGenerationsUsed: 0,
-      aiRegenerationsUsed: 0,
-      trialAiCreditsUsed: WORKSPACE_TRIAL_AI_CREDITS_LIMIT,
-    },
-    update: {
-      cycleStart: new Date(),
-      aiGenerationsUsed: 0,
-      aiRegenerationsUsed: 0,
-    },
-  });
-}
-
-/** Inbox drafting, automatic replies and performance analysis share the included AI allowance. */
-export async function consumeCalendarAiGeneration(calendarId: string) {
-  const calendar = await db.socialCalendar.findUnique({ where: { id: calendarId }, select: { managerId: true } });
-  if (!calendar) return { allowed: false, used: 0, limit: 0, remaining: 0, engageTrial: false };
-  return consumeAiGeneration(calendar.managerId);
-}
-
-/**
- * Atomically consumes one AI regeneration.
- */
-export async function consumeAiRegeneration(
-  creatorId: string
-): Promise<{
-  allowed: boolean;
-  used: number;
-  limit: number;
-  remaining: number;
-  cycleStart?: Date;
-}> {
-  const creator = await db.creator.findUnique({
-    where: { id: creatorId },
-    select: {
+export const workspaceAiOwnerSelect = {
+  id: true,
   contentWorkspacePlan: true,
   contentWorkspaceBillingStatus: true,
   contentWorkspaceTrialEndsAt: true,
-  ...complimentaryAccessSelect, isComped: true,
+  ...complimentaryAccessSelect,
+  isComped: true,
   compedUntil: true,
-},
+} as const;
+
+export async function getCalendarFreeTrialOwner(calendarId: string) {
+  const calendar = await db.socialCalendar.findUnique({
+    where: { id: calendarId },
+    select: { manager: { select: workspaceAiOwnerSelect } },
   });
+  return calendar?.manager && isFreeWorkspaceTrial(calendar.manager) ? calendar.manager : null;
+}
 
-  if (!creator) {
-    return {
-      allowed: false,
-      used: 0,
-      limit: 0,
-      remaining: 0,
-    };
-  }
-
-  const plan = getContentWorkspacePlan(creator);
-
-  if (!plan || !canAccessContentWorkspace(creator)) {
-    return {
-      allowed: false,
-      used: 0,
-      limit: 0,
-      remaining: 0,
-    };
-  }
-
-  const limit = CONTENT_WORKSPACE_PLANS[plan].aiRegenerations;
-  const usage = await getOrCreateContentWorkspaceUsage(creatorId, plan === "ENGAGE" && creator.contentWorkspaceBillingStatus === "TRIAL");
-
-  if (usage.aiRegenerationsUsed >= limit || usage.aiGenerationsUsed >= limit) {
-    return {
-      allowed: false,
-      used: usage.aiGenerationsUsed,
-      limit,
-      remaining: 0,
-    };
-  }
-
-  const consumed = await db.contentWorkspaceUsage.updateMany({
-    where: { creatorId, cycleStart: usage.cycleStart, aiRegenerationsUsed: { lt: limit }, aiGenerationsUsed: { lt: limit } },
-    data: { aiRegenerationsUsed: { increment: 1 }, aiGenerationsUsed: { increment: 1 } },
+export async function getTrialAiCreditsRemaining(creatorId: string) {
+  const usage = await db.contentWorkspaceUsage.findUnique({
+    where: { creatorId }, select: { trialAiCreditsUsed: true },
   });
-  const updated = await db.contentWorkspaceUsage.findUniqueOrThrow({ where: { creatorId } });
+  return Math.max(0, WORKSPACE_TRIAL_AI_CREDIT_LIMIT - (usage?.trialAiCreditsUsed ?? 0));
+}
+
+/** Atomically reserves AI allowance before a provider call. */
+export async function consumeAiGeneration(creatorId: string, trialCost: 1 | 3 = 1) {
+  return consumeWorkspaceAi(creatorId, false, trialCost, false);
+}
+
+export async function consumeCalendarAiGeneration(
+  calendarId: string,
+  { trialOnly = false, database = db }: { trialOnly?: boolean; database?: Prisma.TransactionClient } = {},
+) {
+  const calendar = await database.socialCalendar.findUnique({ where: { id: calendarId }, select: { managerId: true } });
+  if (!calendar) return { allowed: false, used: 0, limit: 0, remaining: 0, freeTrial: false };
+  return consumeWorkspaceAi(calendar.managerId, false, 1, trialOnly, database);
+}
+
+export async function consumeAiRegeneration(creatorId: string) {
+  return consumeWorkspaceAi(creatorId, true, 1, false);
+}
+
+async function consumeWorkspaceAi(creatorId: string, regenerate: boolean, trialCost: 1 | 3, trialOnly: boolean, database: Prisma.TransactionClient = db) {
+  const creator = await database.creator.findUnique({ where: { id: creatorId }, select: workspaceAiOwnerSelect });
+  const plan = creator && getWorkspaceAiPlan(creator);
+  if (!creator || !plan || !canAccessContentWorkspace(creator)) {
+    return { allowed: false, used: 0, limit: 0, remaining: 0, freeTrial: false };
+  }
+
+  const freeTrial = isFreeWorkspaceTrial(creator);
+  if (trialOnly && !freeTrial) return { allowed: true, used: 0, limit: 0, remaining: 0, freeTrial };
+  const usage = await getOrCreateContentWorkspaceUsage(creatorId, freeTrial, database);
+  const entitlements = CONTENT_WORKSPACE_PLANS[plan];
+  const limit = freeTrial ? WORKSPACE_TRIAL_AI_CREDIT_LIMIT : regenerate ? entitlements.aiRegenerations : entitlements.aiGenerations;
+
+  const change: Prisma.ContentWorkspaceUsageUpdateManyArgs = freeTrial ? {
+    where: {
+      creatorId, trialAiCreditsUsed: { lte: limit - trialCost },
+      creator: { contentWorkspaceBillingStatus: "TRIAL", contentWorkspaceTrialEndsAt: { gt: new Date() } },
+    },
+    data: { trialAiCreditsUsed: { increment: trialCost } },
+  } : {
+    where: {
+      creatorId, cycleStart: usage.cycleStart, aiGenerationsUsed: { lt: limit },
+      ...(regenerate ? { aiRegenerationsUsed: { lt: limit } } : {}),
+    },
+    data: {
+      aiGenerationsUsed: { increment: 1 },
+      ...(regenerate ? { aiRegenerationsUsed: { increment: 1 } } : {}),
+    },
+  };
+  const consumed = await database.contentWorkspaceUsage.updateMany(change);
+  const updated = await database.contentWorkspaceUsage.findUniqueOrThrow({ where: { creatorId } });
+  const used = freeTrial ? updated.trialAiCreditsUsed : updated.aiGenerationsUsed;
   return {
-    allowed: consumed.count === 1,
-    used: updated.aiGenerationsUsed, limit, cycleStart: usage.cycleStart,
-    remaining: Math.max(0, limit - updated.aiGenerationsUsed),
+    allowed: consumed.count === 1, freeTrial, used, limit,
+    remaining: Math.max(0, limit - used), cycleStart: usage.cycleStart,
   };
 }
+
 /**
  * Releases expired pending Marketing Workspace storage reservations.
  *

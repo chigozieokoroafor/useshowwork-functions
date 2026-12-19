@@ -1,3 +1,4 @@
+import { refreshWindowMs } from "../channelRefresh";
 import { syncSocialPostComments } from "@/lib/socialComments/service";
 import { refreshInstagramLoginConnection } from "@/lib/instagramLoginConnection";
 import { usesInstagramLogin } from "@/lib/instagramLoginScopes";
@@ -41,9 +42,14 @@ function accountSnapshotFields(metrics: NormalizedSocialMetrics, followerGrowth:
   };
 }
 
-function needsReauthorization(error: unknown) {
-  const message = error instanceof Error ? error.message.toLowerCase() : "";
-  return message.includes("renew") || message.includes("expired") || message.includes("permission is missing") || message.includes("scope_not_authorized");
+// Analytics permissions, rate limits and temporary refresh failures do
+// not establish that publishing or messaging credentials were revoked.
+function needsReauthorization(connection: SocialConnection, error: unknown) {
+  if (!connection.accessToken) return true;
+  if (error instanceof Error && "metaCode" in error && error.metaCode === 190) return true;
+  const expired = (connection.accessTokenExpiresAt?.getTime() ?? Infinity) <= Date.now();
+  const renewable = connection.refreshToken && (!connection.refreshTokenExpiresAt || connection.refreshTokenExpiresAt.getTime() > Date.now());
+  return expired && !renewable;
 }
 
 async function syncConnection(initialConnection: SocialConnection & {
@@ -66,9 +72,9 @@ async function syncConnection(initialConnection: SocialConnection & {
     data: { lastSyncAttemptAt: new Date(), lastSyncError: null },
   });
 
+  let connection: SocialConnection = initialConnection;
   try {
-    let connection: SocialConnection = initialConnection;
-    const expiring = connection.accessTokenExpiresAt && connection.accessTokenExpiresAt.getTime() <= Date.now() + 60_000;
+    const expiring = connection.accessTokenExpiresAt && connection.accessTokenExpiresAt.getTime() <= Date.now() + refreshWindowMs(connection.platform);
     if (usesInstagramLogin(connection)) connection = await refreshInstagramLoginConnection(connection);
     else if (expiring && adapter.refreshConnection) connection = await adapter.refreshConnection(connection);
     else if (expiring) throw new Error(`${connection.platform} connection has expired. Reconnect the account to continue reporting.`);
@@ -202,13 +208,25 @@ async function syncConnection(initialConnection: SocialConnection & {
     return { connectionId: connection.id, status: "SYNCED" as const, postsUpdated: postMetrics.size };
   } catch (error) {
     const message = error instanceof Error ? error.message : "Social reporting sync failed.";
-    await db.socialConnection.updateMany({
-      where: { id: initialConnection.id, status: "CONNECTED", connectedAt: initialConnection.connectedAt, accessToken: initialConnection.accessToken },
+    const reauth = needsReauthorization(connection, error);
+    const updated = await db.socialConnection.updateMany({
+      where: { id: connection.id, status: "CONNECTED", connectedAt: connection.connectedAt, accessToken: connection.accessToken },
       data: {
-        status: needsReauthorization(error) ? "NEEDS_REAUTH" : initialConnection.status,
+        ...(reauth ? { status: "NEEDS_REAUTH" as const } : {}),
         lastSyncError: message.slice(0, 2000),
       },
     });
+    const tokenRejected = error instanceof Error && "tokenRejected" in error && error.tokenRejected === true;
+    if ((reauth || tokenRejected) && updated.count) {
+      const { recordWorkspaceNotice } = await import("@/lib/workspaceNotifications");
+      await recordWorkspaceNotice({
+        calendarId: connection.calendarId, kind: "channel", actor: "Showwork",
+        key: `${connection.id}:reauth:${connection.connectedAt?.toISOString()}`,
+        title: reauth ? `Reconnect ${connection.platform} in Channels` : "TikTok analytics access interrupted",
+        description: reauth ? "Access has expired or was revoked. Reconnect to resume syncing."
+          : "TikTok rejected analytics access. We’ll retry automatically. If this continues, reconnect in Channels.",
+      });
+    }
     console.error(`Reporting sync failed for ${initialConnection.platform} connection ${initialConnection.id}:`, error);
     return { connectionId: initialConnection.id, status: "FAILED" as const, error: message };
   }

@@ -1,3 +1,9 @@
+import { instagramOptions } from './state';
+import {formatImportedRow} from '../calendarImport/formatting';
+import { canPreviewMetaComments } from "@/lib/metaCommentScopes";
+import { trialPaidAiNotice, trialContentDraftCost, WORKSPACE_TRIAL_MAX_DRAFTS, WORKSPACE_TRIAL_INSTRUCTION_LIMIT } from "../contentWorkspaceEntitlements";
+import { metaSubjectKey, type MetaAuthorizationIdentity } from "../metaAuthorizationIdentity";
+import { channelNames, recordWorkspaceNotice } from "../workspaceNotifications";
 import { clientRevisionNote } from "../clientPostReview";
 import { calendarSlugCandidate } from "@/lib/calendarSlug";
 import { brandPersonalityDocumentId } from "../knowledge/brandPersonality";
@@ -13,7 +19,7 @@ import { accountAuthorizationHash,policyHash } from './eligibilityPolicy';
 import { parseTikTokSettings,validateTikTokSettings,TIKTOK_CONSENT_VERSION,type TikTokCreator } from '../tiktokSettings';
 import { tikTokConsentHash } from '../tiktokConsent';
 import { validateTeamAssignment,canManageTeamRole,effectiveTeamPermissions,normalizeTeamRole,needsAdvancedTeamPermissions } from '../calendarTeamPolicy';
-import {getContentWorkspacePlan,canAccessContentWorkspace,canUseContentWorkspaceFeature} from '../contentWorkspacePolicy';
+import {getContentWorkspacePlan,canAccessContentWorkspace,canUseContentWorkspaceFeature,isFreeWorkspaceTrial} from '../contentWorkspacePolicy';
 import type {ContentWorkspaceAccount} from '../contentWorkspaceUsage';
 import type { OwnershipDatabase,OwnershipTransaction } from './ownership';
 import {createPublishingIntentActions,type IntentRequest} from './intentActions';
@@ -23,9 +29,9 @@ import {validateConfirm} from '../calendarImport/validation';
 import {approvalFor,duplicateIndex,rowIssues,parsePlatforms,type ExistingPost} from '../calendarImport/mapping';
 export function createCanonicalApplicationActions(deps:{database:OwnershipDatabase;policy:Omit<ValidationDependencies,'database'>;
  creatorInfo(calendarId:string,accountId:string):Promise<TikTokCreator>;
- verifyAccount(tx:OwnershipTransaction,input:unknown):Promise<{connectionId:string;providerAccountId:string;platform:string;tokenScopes:string;accessToken:string;expiresAt:Date|null;refreshToken?:string;refreshTokenExpiresAt?:Date;accountName?:string;username?:string;instagramPageId?:string;linkedinMemberId?:string}>;
+ verifyAccount(tx:OwnershipTransaction,input:unknown):Promise<{connectionId:string;providerAccountId:string;platform:string;tokenScopes:string;accessToken:string;expiresAt:Date|null;refreshToken?:string;refreshTokenExpiresAt?:Date;accountName?:string;username?:string;instagramPageId?:string;linkedinMemberId?:string;metaAuthorization?:MetaAuthorizationIdentity}>;
  authorizeBilling(tx:OwnershipTransaction,actor:string,ownerId:string):Promise<void>;
- validateUsage(tx:OwnershipTransaction,input:{actor:string;calendarId:string;kind:'AI_DRAFT'|'AI_REGENERATION'|'UPLOAD'|'MEMBERSHIP';deltaBytes?:string}):Promise<void>;
+ validateUsage(tx:OwnershipTransaction,input:{actor:string;calendarId:string;kind:'AI_DRAFT'|'AI_REGENERATION'|'UPLOAD'|'MEMBERSHIP';deltaBytes?:string;trialCost?:1|3}):Promise<void>;
  retention(tx:OwnershipTransaction,actor:string,resource:string):Promise<Date>;
  authorizeCreatorDeletion?:(tx:OwnershipTransaction,actor:string,subject:string)=>Promise<void>;
  generateContent?:(request:Record<string,unknown>)=>Promise<Record<string,any>[]>;
@@ -71,6 +77,13 @@ export function createCanonicalApplicationActions(deps:{database:OwnershipDataba
    if(input.fields){const data=calendarPostData(input.calendarId,{...input.fields,postDate:(input.postDate??new Date()).toISOString()},input.platform as SocialPlatform),values:unknown[]=[input.id],assignments:string[]=[];
     for(const field of [...POST_TEXT_FIELDS,'tikTokPrivacyLevel'] as const){values.push(data[field]??null);assignments.push(`"${field}"=$${values.length}`);}
     await tx.query(`UPDATE "CalendarPost" SET ${assignments.join(',')},"updatedAt"=clock_timestamp() WHERE id=$1`,values);
+    if(data.commentAutoReplySince){
+     if(!canPreviewMetaComments(input.actor))throw Error('COMMENT_AUTO_REPLY_UNAVAILABLE');
+     await v.validateWorkspacePermission(tx,{actor:input.actor,calendarId:input.calendarId,permission:'publishing.manage'});
+     const owner=(await tx.query(`SELECT c.* FROM "Creator" c JOIN "SocialCalendar" w ON w."managerId"=c.id WHERE w.id=$1`,[input.calendarId])).rows[0] as ContentWorkspaceAccount;
+     if(!owner||!canPreviewMetaComments(owner.id)||!canUseContentWorkspaceFeature(owner,'aiAutoReplies'))throw Error('COMMENT_AUTO_REPLY_UNAVAILABLE');
+     await tx.query(`UPDATE "CalendarPost" SET "commentAutoReplySince"=$2 WHERE id=$1`,[input.id,data.commentAutoReplySince]);
+    }
     const custom=(data.customFields as {create:{label:string;value:string}[]}).create;for(const field of custom)await tx.query(`INSERT INTO "CalendarPostCustomField"(id,"postId",label,value) VALUES($1,$2,$3,$4)`,[randomUUID(),input.id,field.label,field.value]);
     if(input.fields.creativeBrief){const brief=parseCreativeBrief(input.fields.creativeBrief);await tx.query(`UPDATE "CalendarPost" SET "creativeBrief"=$2::jsonb WHERE id=$1`,[input.id,JSON.stringify(brief)]);await tx.query(`INSERT INTO "CalendarPostAiGeneration"(id,"postId","generationNumber","postDate",platform,"postType",category,hook,script,caption,"contentIdea",cta,hashtags,"creativeBrief") SELECT $2,id,1,"postDate",platform,"postType",category,hook,script,caption,"contentIdea",cta,hashtags,"creativeBrief" FROM "CalendarPost" WHERE id=$1`,[input.id,randomUUID()]);}
    }return {ok:true,postId:input.id};
@@ -80,10 +93,11 @@ export function createCanonicalApplicationActions(deps:{database:OwnershipDataba
   await permission(input.actor,input.calendarId,'calendar.edit');return replay(input.operationId,input.actor,input,async tx=>{
    const {v}=services(tx);await v.lockForPolicyChange(tx);await v.validateWorkspacePermission(tx,{actor:input.actor,calendarId:input.calendarId,permission:'calendar.edit'});const p=await post(tx,input.postId,input.calendarId);
    if(p.approvalStatus==='APPROVED')throw Error('APPROVED_CONTENT_LOCKED');if(p.publishWorkerStartedAt||p.tikTokInitStartedAt||p.tikTokPublishId||p.instagramMediaId||p.platformPostId)throw Error('PENDING_RECONCILIATION');await invalidate(tx,p,input.actor,input.operationId);
-   const patch=input.patch??{};const allowed=['postDate','platform','postType','category','hook','script','contentIdea','cta','hashtags','taggedAccounts','linkUrl','tikTokPrivacyLevel','creativeBrief','creativeDevelopment','expectedUpdatedAt'];
+   const patch=input.patch??{};const allowed=['postDate','platform','postType','category','hook','script','contentIdea','cta','hashtags','taggedAccounts','instagramOptions','linkUrl','tikTokPrivacyLevel','creativeBrief','creativeDevelopment','expectedUpdatedAt'];
    if(patch.expectedUpdatedAt && new Date(String(patch.expectedUpdatedAt)).getTime()!==new Date(p.updatedAt).getTime())throw Error('CONTENT_CHANGED_RELOAD_REQUIRED');
    const assignments:string[]=[],values:unknown[]=[p.id];for(const [key,value] of Object.entries(patch)){if(key==='expectedUpdatedAt')continue;if(!allowed.includes(key))throw Error('UNSUPPORTED_POST_FIELD');let normalized:unknown=value;
-    if(key==='creativeBrief'){normalized=value===null?null:JSON.stringify(parseCreativeBrief(value));}
+    if(key==='instagramOptions'){instagramOptions(value);}
+    else if(key==='creativeBrief'){normalized=value===null?null:JSON.stringify(parseCreativeBrief(value));}
     else if(key==='creativeDevelopment'){if(value!==null&&(typeof value!=='object'||Array.isArray(value)||JSON.stringify(value).length>150000))throw Error('INVALID_CREATIVE_DEVELOPMENT');normalized=value===null?null:JSON.stringify(value);}
     else if(key==='postDate'){normalized=new Date(String(value));if(!Number.isFinite((normalized as Date).getTime()))throw Error('INVALID_POST_DATE');}
     else if(key==='platform'){if(!['INSTAGRAM','TIKTOK','FACEBOOK','LINKEDIN','X','YOUTUBE'].includes(String(value)))throw Error('INVALID_PLATFORM');}
@@ -301,7 +315,7 @@ export function createCanonicalApplicationActions(deps:{database:OwnershipDataba
    const rows=(await tx.query(`SELECT p.*,COALESCE((SELECT jsonb_agg(jsonb_build_object('label',label,'value',value)) FROM "CalendarPostCustomField" f WHERE f."postId"=p.id),'[]'::jsonb) AS "customFields" FROM "CalendarPost" p WHERE "calendarId"=$1`,[calendarId])).rows;
    const duplicates=duplicateIndex(rows as ExistingPost[],input.options.timezone),postIds:string[]=[],skipped:string[]=[];let firstDate:string|null=null;
    const scoped={transaction:<T>(fn:(t:OwnershipTransaction)=>Promise<T>)=>fn(tx)},actions=createCanonicalApplicationActions({...deps,database:scoped});
-   for(const row of input.rows){const iso=rowIssues(row,input.options).iso!;
+   for(const rawRow of input.rows){const row=formatImportedRow(rawRow),iso=rowIssues(row,input.options).iso!;
     for(const platform of parsePlatforms(row.platform)){
      const candidate={...row,id:row.id,postDate:iso,platform} as ExistingPost;
      if(duplicates.exact(candidate)){skipped.push(row.id+':'+platform);continue;}
@@ -353,8 +367,10 @@ export function createCanonicalApplicationActions(deps:{database:OwnershipDataba
    const old=(await tx.query(`SELECT * FROM "PublishingApplicationOperation" WHERE "operationId"=$1`,[input.operationId])).rows[0];if(old){if(old.actor!==input.actor||old.requestHash!==hash)throw Error('OPERATION_CONFLICT');return {completed:old.result};}
    if((await tx.query(`SELECT 1 FROM "PublishingApplicationOperation" WHERE "operationId"=$1`,[input.operationId+'-quota'])).rows.length)throw Error('AI_GENERATION_PENDING_RECONCILIATION');
    const calendar=(await tx.query(`SELECT * FROM "SocialCalendar" WHERE id=$1`,[input.calendarId])).rows[0];if(!calendar||!(await tx.query(`SELECT 1 FROM "CalendarBusinessDocument" WHERE "calendarId"=$1 AND id<>$2 AND NULLIF(TRIM("extractedText"),'') IS NOT NULL LIMIT 1`,[input.calendarId,brandPersonalityDocumentId(input.calendarId)])).rows.length)throw Error('Upload a business document before generating content');
-   if(b.usePerformanceRecommendations===true){const owner=(await tx.query(`SELECT * FROM "Creator" WHERE id=$1`,[calendar.managerId])).rows[0] as ContentWorkspaceAccount;if(!canUseContentWorkspaceFeature(owner,'performanceRecommendations'))throw Error('Upgrade to Studio to use performance recommendations');}
-   await deps.validateUsage(tx,{actor:input.actor,calendarId:input.calendarId,kind:'AI_DRAFT'});
+   const owner=(await tx.query(`SELECT * FROM "Creator" WHERE id=$1`,[calendar.managerId])).rows[0] as ContentWorkspaceAccount;
+   if(isFreeWorkspaceTrial(owner)&&(planned.drafts>WORKSPACE_TRIAL_MAX_DRAFTS||b.customInstructions?.length>WORKSPACE_TRIAL_INSTRUCTION_LIMIT))throw Error(trialPaidAiNotice.code);
+   if(b.usePerformanceRecommendations===true&&!canUseContentWorkspaceFeature(owner,'performanceRecommendations'))throw Error('Upgrade to Studio to use performance recommendations');
+   await deps.validateUsage(tx,{actor:input.actor,calendarId:input.calendarId,kind:'AI_DRAFT',trialCost:trialContentDraftCost(planned.drafts)});
    await tx.query(`INSERT INTO "PublishingApplicationOperation"("operationId",actor,"requestHash",result) VALUES($1,$2,$3,$4)`,[input.operationId+'-quota',input.actor,hash,{reserved:true}]);return {calendar};
   });if('completed'in reservation)return reservation.completed;
   const ideas=await deps.generateContent({...b,calendarId:input.calendarId,clientName:reservation.calendar.clientName,businessSummary:reservation.calendar.aiBusinessSummary});
@@ -375,7 +391,7 @@ export function createCanonicalApplicationActions(deps:{database:OwnershipDataba
  type AccountEvidence=Awaited<ReturnType<typeof deps.verifyAccount>>;
  async function bindVerifiedAccount(input:{operationId:string;actor:string;calendarId:string;platform:string;evidence?:AccountEvidence;disconnect?:boolean;expectedAccountVersion?:number;operationRequest?:Record<string,unknown>;selectionOperationId?:string}){
   const request=input.operationRequest?{actor:input.actor,calendarId:input.calendarId,platform:input.platform,operationRequest:input.operationRequest}:{...input,evidence:input.evidence?{providerAccountId:input.evidence.providerAccountId,connectionId:input.evidence.connectionId,tokenScopes:input.evidence.tokenScopes,credentialHash:policyHash(input.evidence)}:undefined};
-  await permission(input.actor,input.calendarId,'channels.manage');return replay(input.operationId,input.actor,request,async tx=>{
+  await permission(input.actor,input.calendarId,'channels.manage');const connected = await replay(input.operationId,input.actor,request,async tx=>{
    const {v}=services(tx);await v.lockForPolicyChange(tx);await v.validateWorkspacePermission(tx,{actor:input.actor,calendarId:input.calendarId,permission:'channels.manage'});
    if(input.selectionOperationId&&(await tx.query(`SELECT 1 FROM "PublishingApplicationOperation" WHERE "operationId"=$1`,[input.selectionOperationId+'-selected'])).rows.length)throw Error('OAUTH_SELECTION_ALREADY_APPLIED');
    await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[`account:${input.calendarId}:${input.platform}`]);
@@ -384,6 +400,13 @@ export function createCanonicalApplicationActions(deps:{database:OwnershipDataba
    const previous=binding?(await tx.query(`SELECT s.* FROM "PublishingAccountVersion" a JOIN "SocialConnection" s ON s.id=a."connectionId" WHERE a."bindingId"=$1 AND a.version=$2`,[binding.id,binding.currentVersion])).rows[0]:null;
    let evidence:AccountEvidence|null=input.evidence??(input.disconnect&&previous?{connectionId:previous.id,platform:previous.platform,providerAccountId:previous.platformAccountId,tokenScopes:previous.tokenScopes??'',accessToken:previous.accessToken??'',expiresAt:previous.accessTokenExpiresAt,refreshToken:previous.refreshToken??undefined,accountName:previous.accountName??undefined,username:previous.username??undefined}:null);
    if(!evidence||evidence.platform!==input.platform)throw Error('VERIFIED_ACCOUNT_REQUIRED');
+   const meta = !input.disconnect && input.platform === 'FACEBOOK' ? evidence.metaAuthorization : undefined;
+   if (meta) {
+    const subjectKey = metaSubjectKey(meta.appId, meta.subjectId);
+    await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[subjectKey]);
+    if ((await tx.query('SELECT id FROM "MetaDataRequest" WHERE "appId"=$1 AND "subjectKey"=$2 AND "requestedAt">=$3 LIMIT 1',
+      [meta.appId, subjectKey, new Date(Math.floor(meta.authorizedAt / 1000) * 1000)])).rows.length) throw Error('META_AUTHORIZATION_REVOKED');
+   }
    const proposed=(await tx.query(`SELECT "calendarId",platform,"platformAccountId" FROM "SocialConnection" WHERE id=$1`,[evidence.connectionId])).rows[0];
    if(proposed&&(proposed.calendarId!==input.calendarId||proposed.platform!==input.platform||proposed.platformAccountId!==evidence.providerAccountId))throw Error('ACCOUNT_CONNECTION_IDENTITY_CONFLICT');
    // Legacy UUIDs are already durable identities. Reuse the exact destination
@@ -392,6 +415,10 @@ export function createCanonicalApplicationActions(deps:{database:OwnershipDataba
    if(existing)evidence={...evidence,connectionId:existing.id};
    const scoped={transaction:<T>(fn:(t:OwnershipTransaction)=>Promise<T>)=>fn(tx)},actions=createCanonicalApplicationActions({...deps,database:scoped,verifyAccount:async()=>evidence});
    const result=await actions.account({operationId:input.operationId+'-bind',actor:input.actor,calendarId:input.calendarId,bindingId:binding?.id??policyHash({calendarId:input.calendarId,platform:input.platform}).slice(0,40),expectedVersion:binding?.currentVersion??0,disconnect:input.disconnect,proof:'trusted-server-evidence'});
+   if (input.platform === 'FACEBOOK' && !input.disconnect) {
+    await tx.query('UPDATE "SocialConnection" SET "metaAuthorizationAppId"=$2,"metaAuthorizationSubjectId"=$3,"metaAuthorizedAt"=$4 WHERE id=$1',
+      [evidence.connectionId, meta?.appId ?? null, meta?.subjectId ?? null, meta ? new Date(meta.authorizedAt) : null]);
+   }
    if(previous&&previous.id!==evidence.connectionId)await tx.query(`UPDATE "SocialConnection" SET status='DISCONNECTED',"updatedAt"=clock_timestamp() WHERE id=$1`,[previous.id]);
    const fields:Record<string,{id:string;token:string;expiry:string;connected:string;name?:string;refresh?:string}>={INSTAGRAM:{id:'instagramAccountId',token:'instagramAccessToken',expiry:'instagramTokenExpiresAt',connected:'instagramConnectedAt',name:'instagramUsername'},TIKTOK:{id:'tikTokOpenId',token:'tikTokAccessToken',expiry:'tikTokAccessTokenExpiresAt',connected:'tikTokConnectedAt',name:'tikTokUsername',refresh:'tikTokRefreshToken'},FACEBOOK:{id:'facebookPageId',token:'facebookAccessToken',expiry:'facebookTokenExpiresAt',connected:'facebookConnectedAt',name:'facebookPageName'},LINKEDIN:{id:'linkedinMemberId',token:'linkedinAccessToken',expiry:'linkedinAccessTokenExpiresAt',connected:'linkedinConnectedAt',name:'linkedinName',refresh:'linkedinRefreshToken'},X:{id:'xUserId',token:'xAccessToken',expiry:'xAccessTokenExpiresAt',connected:'xConnectedAt',name:'xUsername',refresh:'xRefreshToken'}};
    const f=fields[input.platform];if(!f)throw Error('INVALID_PLATFORM');const values:unknown[]=[input.calendarId,input.disconnect?null:evidence.providerAccountId,input.disconnect?null:evidence.accessToken,input.disconnect?null:evidence.expiresAt,input.disconnect?null:new Date()],assignments=[`"${f.id}"=$2`,`"${f.token}"=$3`,`"${f.expiry}"=$4`,`"${f.connected}"=$5`];
@@ -402,6 +429,12 @@ export function createCanonicalApplicationActions(deps:{database:OwnershipDataba
    if(input.selectionOperationId)await tx.query(`INSERT INTO "PublishingApplicationOperation"("operationId",actor,"requestHash",result) VALUES($1,$2,$3,$4)`,[input.selectionOperationId+'-selected',input.actor,policyHash(request),{accountId:input.evidence?.providerAccountId,operationId:input.operationId}]);
    return {ok:true,...result};
   });
+  if (!input.disconnect) await recordWorkspaceNotice({
+   calendarId: input.calendarId, key: input.operationId, kind: "channel", actorId: input.actor,
+   title: `${channelNames[input.platform] ?? input.platform} connected`,
+   description: input.evidence?.accountName ?? input.evidence?.username ?? undefined,
+  }, (sql,args)=>deps.database.transaction(tx=>tx.query(sql,args)));
+  return connected;
  }
  async function regenerate(input:{operationId:string;actor:string;calendarId:string;postId:string;body:Record<string,any>}){
   if(!deps.regenerateContent)throw Error('AI_REGENERATION_SERVICE_REQUIRED');await permission(input.actor,input.calendarId,'calendar.edit');const hash=policyHash(input);

@@ -1,3 +1,4 @@
+import { refreshWindowMs } from "./channelRefresh";
 import { publishingIntegrationInstalled, invokePublishingEntrypoint, assertLegacyPublishingAllowed, publishingRetentionRequired } from "@/lib/publishing/applicationBoundary";
 import type { SocialConnection } from "@prisma/client";
 import { db } from "@/lib/db";
@@ -17,7 +18,7 @@ export async function freshTikTokConnection(connection: SocialConnection, databa
     } else await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`tiktok-refresh:${connection.platformAccountId}`}))`;
     const current = await tx.socialConnection.findUniqueOrThrow({ where: { id: connection.id } });
     if (current.status !== "CONNECTED" || !current.accessToken) throw new Error("Reconnect TikTok before continuing.");
-    if (current.accessTokenExpiresAt && current.accessTokenExpiresAt.getTime() > Date.now() + 60_000) return current;
+    if (current.accessTokenExpiresAt && current.accessTokenExpiresAt.getTime() > Date.now() + refreshWindowMs(current.platform)) return current;
     if (!current.refreshToken || (current.refreshTokenExpiresAt && current.refreshTokenExpiresAt.getTime() <= Date.now())) throw new Error("TikTok's connection expired. Reconnect the account.");
     const tokens = await refreshTikTokAccessToken(current.refreshToken);
     if (tokens.open_id !== current.platformAccountId) throw new Error("TikTok's account changed. Reconnect before continuing.");

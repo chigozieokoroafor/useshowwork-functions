@@ -1,10 +1,12 @@
+import { workspaceAiOwnerSelect } from "@/lib/contentWorkspaceUsage";
+import { isFreeWorkspaceTrial } from "@/lib/contentWorkspacePolicy";
 import { sourceAllowed, type ResearchPlan } from "./researchPlan";
 import { brandPersonalityDocumentId, readBrandPersonality, brandPersonalityContext } from "./brandPersonality";
 import { fullDocumentEvidence } from "./fullDocuments";
 import type { RetrievalRequest } from "./hybrid/query";
-import { db } from "../../lib/db";
+import { db } from "@/lib/db";
 import { retrievePassages, sourceFingerprint } from "./retrieval";
-import { updateBusinessSummaryWithDocument } from "../../lib/openai";
+import { updateBusinessSummaryWithDocument } from "@/lib/openai";
 
 export async function getBusinessKnowledgeContext(calendarId: string, query: string, purpose: "reply" | "content" | "analytics" = "reply", request: RetrievalRequest = {}) {
   const [sources, calendar] = await Promise.all([
@@ -13,6 +15,7 @@ export async function getBusinessKnowledgeContext(calendarId: string, query: str
       where: { id: calendarId },
       select: {
         clientName: true,
+        manager: { select: workspaceAiOwnerSelect },
         headerTitle: true,
         headerDescription: true,
         aiBusinessSummary: true,
@@ -30,7 +33,8 @@ export async function getBusinessKnowledgeContext(calendarId: string, query: str
   const profileId = brandPersonalityDocumentId(calendarId);
   const personality = brandPersonalityContext(readBrandPersonality(sources.find(source => source.id === profileId)?.extractedText));
   const factualSources = sources.filter(source => source.id !== profileId);
-  const fullContent = purpose === "content";
+  const freeTrial = calendar?.manager && isFreeWorkspaceTrial(calendar.manager);
+  const fullContent = purpose === "content" && !freeTrial;
   // Re-check the snapshot before using indexed evidence; deleted/changed sources cannot survive a concurrent read.
   if (fullContent) {
     const current = await db.calendarBusinessDocument.findMany({ where: { calendarId }, select: { id:true, originalName:true, extractedText:true, websiteUrl:true } });
@@ -55,7 +59,7 @@ export async function getBusinessKnowledgeContext(calendarId: string, query: str
     connectedChannels.length ? `- Connected Social Channels: ${connectedChannels.join(', ')}` : null,
   ].filter(Boolean).join('\n') : "";
 
-  const overview = calendar?.aiBusinessSummary?.trim()
+  const overview = calendar?.aiBusinessSummary?.trim() && calendar.aiBusinessSummarySourceHash === hash
     ? `\n\nBUSINESS OVERVIEW (current workspace summary of business, audience and products):\n${calendar.aiBusinessSummary.slice(0, 6000)}`
     : "";
 
@@ -69,21 +73,26 @@ export async function getBusinessKnowledgeContext(calendarId: string, query: str
 
   let context = profileSection + personalitySection + (evidenceSection || (overview ? "" : "\nNo usable business source material is available. Brand personality is style only; do not invent business facts. Request clarification or hand off to a human.")) + overview;
 
-  const run = (await db.businessResearchRun.findFirst({
+  // Never use market hypotheses in customer replies or reuse findings tied to removed sources.
+  if (purpose === "reply") return context;
+  const run = await db.businessResearchRun.findFirst({
     where: { calendarId, status: "SUCCEEDED", sourceHash: hash, completedAt: { gte: new Date(Date.now() - 30 * 86400000) } },
     orderBy: { completedAt: "desc" },
-  })) ?? (await db.businessResearchRun.findFirst({
-    where: { calendarId, status: "SUCCEEDED", completedAt: { gte: new Date(Date.now() - 30 * 86400000) } },
-    orderBy: { completedAt: "desc" },
-  }));
+  });
   const result = run?.result as { findings?: { id: string; title: string; learning: string; application: string; sourceUrls: string[] }[] } | null;
-  const findings = result?.findings?.filter(f => !(run?.excludedFindingIds ?? []).includes(f.id) && f.sourceUrls.some(url => sourceAllowed(url, (calendar?.researchPlan as ResearchPlan | null)?.excludedDomains ?? []))).map(f => ({ ...f, sourceUrls: f.sourceUrls.filter(url => sourceAllowed(url, (calendar?.researchPlan as ResearchPlan | null)?.excludedDomains ?? [])) })) ?? [];
+  const findings = result?.findings?.filter(f => !(run?.excludedFindingIds ?? []).includes(f.id) && Array.isArray(f.sourceUrls) && f.sourceUrls.some(url => sourceAllowed(url, (calendar?.researchPlan as ResearchPlan | null)?.excludedDomains ?? []))).map(f => ({ ...f, sourceUrls: f.sourceUrls.filter(url => sourceAllowed(url, (calendar?.researchPlan as ResearchPlan | null)?.excludedDomains ?? [])) })) ?? [];
   if (findings.length) context += `\n\nEXTERNAL RESEARCH — hypotheses and market findings for context, not verified business facts. Observed analytics and documented facts take precedence. Cite the sources when discussing these findings:\n${JSON.stringify(findings).slice(0, 14000)}`;
   return context;
 }
 
 export async function rebuildBusinessKnowledge(calendarId: string) {
-  const calendar = await db.socialCalendar.findUniqueOrThrow({ where: { id: calendarId }, select: { clientName: true } });
+  const calendar = await db.socialCalendar.findUniqueOrThrow({
+    where: { id: calendarId },
+    select: { clientName: true, aiBusinessSummary: true, aiBusinessSummaryUpdatedAt: true, manager: { select: workspaceAiOwnerSelect } },
+  });
+  if (isFreeWorkspaceTrial(calendar.manager)) {
+    return { summary: calendar.aiBusinessSummary, updatedAt: calendar.aiBusinessSummaryUpdatedAt };
+  }
   const sources = await db.calendarBusinessDocument.findMany({ where: { calendarId } });
   const hash = sourceFingerprint(sources);
   const text = retrievePassages(sources, "business audience products services pricing policies brand voice objectives constraints", 45000);
@@ -95,4 +104,3 @@ export async function rebuildBusinessKnowledge(calendarId: string) {
   await db.socialCalendar.update({ where: { id: calendarId }, data: { aiBusinessSummary: summary, aiBusinessSummarySourceHash: hash, aiBusinessSummaryUpdatedAt: updatedAt } });
   return { summary, updatedAt };
 }
-

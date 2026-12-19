@@ -26,7 +26,7 @@ export function offerMatches(offer: OfferRule, product: BillingProduct, plan: st
   const selectedPlan = product === "DELIVERY" ? offer.deliveryTier : offer.workspacePlan;
   return !offer.revokedAt && (!offer.availableUntil || offer.availableUntil > now) &&
     (offer.product === "BOTH" || offer.product === product) &&
-    (!selectedPlan || selectedPlan === plan) && (!offer.billingCycle || offer.billingCycle === cycle) &&
+    (plan === "ENGAGE" ? selectedPlan === plan : !selectedPlan || selectedPlan === plan) && (!offer.billingCycle || offer.billingCycle === cycle) &&
     // Annual commitments must fit whole years. No silent rounding of a three-month offer to a year.
     (cycle === "MONTHLY" || offer.durationMonths % 12 === 0);
 }

@@ -1,5 +1,5 @@
 /** Stage 4C.4 mock-only provider composition. No live native default exports/imports. */
-import { buildCaption, validatePublishContent } from './state';
+import { instagramPlan, buildCaption, validatePublishContent } from './state';
 import { parseTikTokSettings, validateTikTokSettings, tikTokPostInfo, type TikTokCreator } from '../tiktokSettings';
 import { policyHash, publishingContentHash } from './eligibilityPolicy';
 import type { CanonicalJob } from './canonicalContract';
@@ -32,6 +32,14 @@ export function classifyProviderSubmission(operation:PublicationOperation,respon
   return {outcome:(['TT_VIDEO_INIT','TT_PHOTO_INIT','FB_VIDEO','FB_REEL_FINISH'].includes(operation)||(operation==='LI_POST'&&response.body.lifecycleState!=='PUBLISHED'))?'ACCEPTED':'CONFIRMED',reference};
  }
 
+export function tikTokTerminalOutcome(response:MockProviderResponse):'CONFIRMED'|'REJECTED'|null{
+ if(!okay(response))return null;
+ const status=response.body.data?.status??response.body.status;
+ if(status==='PUBLISH_COMPLETE')return 'CONFIRMED';
+ if(status==='FAILED')return 'REJECTED';
+ return null;
+}
+
 export function createCapabilityProviderIntegration(deps:{environment:'isolated-mock'|'production-canonical';database:OwnershipDatabase;authorization:ReturnType<typeof createExternalPublicationAuthorization>;
  validation:Pick<ReturnType<typeof createPublishingValidationAdapters>,'validateExecution'>;spool:DurableProviderSpool;io:MockProviderIO;signal?:AbortSignal}){
  check(deps.environment==='isolated-mock'&&deps.io.kind==='local-mock'||deps.environment==='production-canonical'&&deps.io.kind==='native-reviewed','REVIEWED_PROVIDER_COMPOSITION_REQUIRED');
@@ -47,7 +55,7 @@ export function createCapabilityProviderIntegration(deps:{environment:'isolated-
     JOIN "PublishingAccountVersion" v ON v."bindingId"=a.id AND v.version=b."accountVersion" LEFT JOIN "PublishingRetryGeneration" g ON g."jobId"=j.id WHERE j.id=$1`,[target.jobId])).rows[0] as CanonicalJob;
    check(r,'CANONICAL_JOB_MISSING');check(['intentId','revision','generation','platform','accountBindingId','accountVersion','providerAccountId','connectionId','contentHash'].every(k=>(r as any)[k]===(target as any)[k]),'PROVIDER_TARGET_CONFLICT');
    await deps.validation.validateExecution(tx,r);
-   const post=(await tx.query(`SELECT platform,"postType",caption,cta,hashtags,"taggedAccounts","linkUrl","tikTokSettings" FROM "CalendarPost" WHERE id=$1`,[r.postId])).rows[0];
+   const post=(await tx.query(`SELECT platform,"postType",caption,cta,hashtags,"taggedAccounts","linkUrl","tikTokSettings",to_jsonb("CalendarPost")->>'instagramOptions' AS "instagramOptions" FROM "CalendarPost" WHERE id=$1`,[r.postId])).rows[0];
    const assets=(await tx.query(`SELECT id,"fileKey","mediaType","displayOrder",to_jsonb(a)->>'objectVersion' AS "objectVersion",to_jsonb(a)->>'contentSha256' AS "contentSha256" FROM "CalendarPostAsset" a WHERE "postId"=$1 ORDER BY "displayOrder",id`,[r.postId])).rows;
    check(publishingContentHash(post,assets)===target.contentHash,'PROVIDER_CONTENT_CHANGED');return {post,assets};
   });
@@ -63,14 +71,29 @@ export function createCapabilityProviderIntegration(deps:{environment:'isolated-
    check(bound&&bound.connectionId===target.connectionId&&bound.providerAccountId===target.providerAccountId,'REFRESH_DESTINATION_CHANGED');
   });await io.refresh(target);const {post,assets}=await snapshot(target);
   if(existing){check(existing.targetHash===policyHash(target),'PREPARATION_TARGET_CONFLICT');return {prepared:true,maySend:false as const};}
-  validatePublishContent(target.platform,assets as {mediaType:string}[],buildCaption(post as any),post.postType);
+  validatePublishContent(target.platform,assets as {mediaType:string}[],buildCaption(post as any),post.postType,!post.creativeBrief||!!post.caption?.trim());
   const video=assets.some(a=>a.mediaType==='VIDEO'),caption=buildCaption(post as any);let refs:string[]=[];let creator:TikTokCreator|undefined;
   if(target.platform==='TIKTOK'){await io.reserveRate(target,'creator');creator=await io.creatorInfo(target);validateTikTokSettings(parseTikTokSettings(post.tikTokSettings),creator,video);}
   const media=await io.media(target,assets,creator);
   if(target.platform==='INSTAGRAM'){
-   for(let i=0;i<assets.length;i++){const r=await io.prepare(target,'IG_CONTAINER',{media:media[i],mediaType:assets[i].mediaType,carousel:assets.length>1,caption:assets.length===1?buildCaption({...post,linkUrl:null} as any):undefined});check(okay(r)&&ref(r.body.id),'IG_CONTAINER_NOT_READY');refs.push(ref(r.body.id)!);
-    if(assets[i].mediaType==='VIDEO'){const status=await io.prepare(target,'IG_CONTAINER_STATUS',{reference:refs.at(-1)});check(okay(status)&&status.body.status_code==='FINISHED','IG_CONTAINER_NOT_READY');}}
-   if(refs.length>1){const r=await io.prepare(target,'IG_CAROUSEL',{children:refs,caption:buildCaption({...post,linkUrl:null} as any)});check(okay(r)&&ref(r.body.id),'IG_CAROUSEL_NOT_READY');refs=[ref(r.body.id)!];}
+   const {items,fields}=instagramPlan(post.instagramOptions,assets as any[],media);
+   const ready=async(id:string)=>{
+    const status=await io.prepare(target,'IG_CONTAINER_STATUS',{reference:id});
+    check(okay(status)&&status.body.status_code==='FINISHED','IG_CONTAINER_NOT_READY');
+   };
+   const text=buildCaption({...post,linkUrl:null} as any);
+   for(const {asset,url} of items){
+    const r=await io.prepare(target,'IG_CONTAINER',{media:url,mediaType:asset.mediaType,carousel:items.length>1,...(items.length===1?{caption:text,...fields}:{})});
+    check(okay(r)&&ref(r.body.id),'IG_CONTAINER_NOT_READY');
+    refs.push(ref(r.body.id)!);
+    await ready(refs.at(-1)!);
+   }
+   if(refs.length>1){
+    const r=await io.prepare(target,'IG_CAROUSEL',{children:refs,caption:text,...fields});
+    check(okay(r)&&ref(r.body.id),'IG_CAROUSEL_NOT_READY');
+    refs=[ref(r.body.id)!];
+    await ready(refs[0]);
+   }
   }else if(target.platform==='FACEBOOK'){
    if(video&&/reel/i.test(post.postType??'')){const r=await io.prepare(target,'FB_REEL_START',{upload_phase:'start'});check(okay(r)&&ref(r.body.video_id),'FB_REEL_NOT_READY');refs=[ref(r.body.video_id)!];const upload=await io.prepare(target,'FB_REEL_UPLOAD',{video_id:refs[0],media:media[0],...(r.body.upload_url?{uploadUrl:r.body.upload_url}:{})});check(okay(upload),'FB_REEL_NOT_READY');}
    else if(!video)for(const url of media){const r=await io.prepare(target,'FB_PHOTO',{url,published:false});check(okay(r)&&ref(r.body.id),'FB_PHOTO_NOT_READY');refs.push(ref(r.body.id)!);}
@@ -128,11 +151,13 @@ export function createCapabilityProviderIntegration(deps:{environment:'isolated-
   await io.refresh(target,{reconciliation:true});if(target.platform==='TIKTOK')await io.reserveRate(target,'status');
   const operation:LookupOperation=target.platform==='TIKTOK'?'TT_STATUS':target.platform==='FACEBOOK'?'FB_VIDEO_STATUS':target.platform==='INSTAGRAM'?'IG_PERMALINK':target.platform==='LINKEDIN'?'LI_POST_GET':'X_TWEET_GET';
   let response:MockProviderResponse;try{response=await io.lookup(target,operation,known.reference!);}catch{return {outcome:'UNKNOWN',reference:known.reference};}
-  const verified=okay(response)&&(operation==='TT_STATUS'?response.body.status==='PUBLISH_COMPLETE':operation==='FB_VIDEO_STATUS'?response.body.video_status==='ready'&&response.body.publishing_status==='complete':response.body.verified===true);
-  // Failed/pending operations retain references; they are never treated as no-send.
+  const verified=okay(response)&&(operation==='FB_VIDEO_STATUS'?response.body.video_status==='ready'&&response.body.publishing_status==='complete':response.body.verified===true);
+  const terminalOutcome=operation==='TT_STATUS'?tikTokTerminalOutcome(response):verified?'CONFIRMED':null;
+  const outcome=terminalOutcome??(known.outcome==='ACCEPTED'?'ACCEPTED':'UNKNOWN');
+  // Keep TikTok's operation reference even on terminal failure. The attempt was sent.
   const ids=target.platform==='TIKTOK'?(response.body.data?.publicaly_available_post_id??response.body.publicaly_available_post_id):undefined;
   const references=Array.isArray(ids)?ids.map(ref).filter((id):id is string=>id!==undefined):undefined;
-  const event=journal.event({authorizationId,jobId:c.jobId,platform:c.platform,operation,kind:'STATUS',outcome:verified?'CONFIRMED':known.outcome==='ACCEPTED'?'ACCEPTED':'UNKNOWN',reference:known.reference,responseHash:policyHash(response),...(references?.length?{publicationReferences:references}:{})});
+  const event=journal.event({authorizationId,jobId:c.jobId,platform:c.platform,operation,kind:'STATUS',outcome,reference:known.reference,responseHash:policyHash(response),...(references?.length?{publicationReferences:references}:{})});
   return journal.capture(event);
  }
  return {prepare,publish:transport.publish,reconcile,

@@ -1,4 +1,4 @@
-import { metaCommentScopes } from "@/lib/metaCommentScopes";
+import { metaCommentScopes } from "@/lib/metaCommentPolicy";
 import { instagramGraphOrigin } from "@/lib/instagramLoginScopes";
 import { metaBusinessManagementScopes } from "@/lib/metaOAuthScopes";
 import { discoverMetaPages, inspectMetaPageAccess, type MetaPageDiscoveryResult } from "@/lib/metaPageDiscovery";
@@ -7,8 +7,8 @@ import { publishingFetch as fetch } from "@/lib/publishing/executionContext";
 // ─────────────────────────────────────────────────────────────
 // INSTAGRAM GRAPH API
 //
-// Facebook Login → Facebook Pages → Instagram Professional
-// Accounts → Instagram Graph API publishing.
+// Facebook Login -> Facebook Pages -> Instagram Professional
+// Accounts -> Instagram Graph API publishing.
 //
 // SERVER-SIDE ONLY.
 //
@@ -368,6 +368,7 @@ export async function createMediaContainer({
   videoUrl,
   caption,
   isCarouselItem = false,
+  options,
   mediaType,
   direct = false,
 }: {
@@ -377,6 +378,7 @@ export async function createMediaContainer({
   videoUrl?: string;
   caption?: string;
   isCarouselItem?: boolean;
+  options?: Record<string,string>;
   mediaType?: InstagramVideoMediaType;
   direct?: boolean;
 }): Promise<string> {
@@ -412,6 +414,10 @@ export async function createMediaContainer({
     params.caption = caption;
   }
 
+  if (!isCarouselItem) {
+    if (params.media_type === "REELS") params.share_to_feed = "true";
+    Object.assign(params, options);
+  }
   if (isCarouselItem) {
     params.is_carousel_item = "true";
   }
@@ -437,12 +443,14 @@ export async function createMediaContainer({
 export async function createCarouselContainer({
   igUserId,
   pageAccessToken,
+  options,
   childContainerIds,
   caption,
   direct = false,
 }: {
   igUserId: string;
   pageAccessToken: string;
+  options?: Record<string,string>;
   childContainerIds: string[];
   direct?: boolean;
   caption?: string;
@@ -463,6 +471,7 @@ export async function createCarouselContainer({
     access_token: pageAccessToken,
     media_type: "CAROUSEL",
     children: childContainerIds.join(","),
+    ...options,
   };
 
   if (caption) {

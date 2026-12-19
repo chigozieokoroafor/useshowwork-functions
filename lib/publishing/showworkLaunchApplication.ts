@@ -60,5 +60,7 @@ export function createShowworkLaunchApplication(input:Omit<Base,'nativePolicy'|'
   'app/api/managed-projects/[id]/brief-attachments/[attachmentId]/route.ts#DELETE@7':deleteAttachment,
  };
  const cleanupOriginals=createOriginalMediaCleanup({database:input.database,storage:input.storage});
- return createShowworkPublishingApplication({...input,cleanupOriginals,nativePolicy:{...input.nativePolicy,handlers,cleanupOriginals,completeMultipartUpload:input.storage.completeOriginalMultipart}});
+ return createShowworkPublishingApplication({...input,cleanupOriginals,nativeReadHandlers:{
+  'app/dashboard/billing/page.tsx#BillingPage@23': async (props) => (await import('@/app/dashboard/billing/page')).default(props),
+ },nativePolicy:{...input.nativePolicy,handlers,cleanupOriginals,completeMultipartUpload:input.storage.completeOriginalMultipart}});
 }

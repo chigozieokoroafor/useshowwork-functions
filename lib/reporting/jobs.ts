@@ -1,3 +1,4 @@
+import { refreshWindowMs } from "../channelRefresh";
 import { randomUUID } from "node:crypto";
 import { db } from "@/lib/db";
 import { canAccessCalendarById } from "@/lib/calendarPermissions";
@@ -12,10 +13,11 @@ export async function enqueueReportingSync(calendarId: string, mode: "automatic"
   const age = mode === "connected" ? 0 : mode === "manual" ? REPORTING_MANUAL_COOLDOWN_MS : REPORTING_STALE_MS;
   const connections = await db.socialConnection.findMany({
     where: { calendarId, platform: { in: [...SYNC_REPORTING_PLATFORMS] }, status: "CONNECTED" },
-    select: { id: true, lastSyncAt: true, lastSyncAttemptAt: true },
+    select: { id: true, platform: true, accessTokenExpiresAt: true, lastSyncAt: true, lastSyncAttemptAt: true },
   });
   for (const connection of connections) {
-    if (connection.lastSyncAt && now.getTime() - connection.lastSyncAt.getTime() < age) continue;
+    const renewalDue = connection.platform === "TIKTOK" && connection.accessTokenExpiresAt && connection.accessTokenExpiresAt.getTime() <= now.getTime() + refreshWindowMs("TIKTOK");
+    if (!renewalDue && connection.lastSyncAt && now.getTime() - connection.lastSyncAt.getTime() < age) continue;
     // Cool down failures too; reopening a report must not hammer a provider.
     if (mode !== "connected" && connection.lastSyncAttemptAt && now.getTime() - connection.lastSyncAttemptAt.getTime() < REPORTING_MANUAL_COOLDOWN_MS) continue;
     await db.reportingSyncJob.upsert({
@@ -78,11 +80,23 @@ export async function runNextReportingJob(calendarId?: string) {
 /** Bounded scan, oldest first; recent attempts naturally rotate behind stale accounts. */
 export async function scheduleReportingSync() {
   const cutoff = new Date(Date.now() - REPORTING_SCHEDULE_MS);
+  const retry = new Date(Date.now() - REPORTING_MANUAL_COOLDOWN_MS);
   const connections = await db.socialConnection.findMany({
     where: { status: "CONNECTED", platform: { in: [...SYNC_REPORTING_PLATFORMS] },
-      AND: [{ OR: [{ lastSyncAt: null }, { lastSyncAt: { lt: cutoff } }] },
-        { OR: [{ lastSyncAttemptAt: null }, { lastSyncAttemptAt: { lt: cutoff } }] },
-        { OR: [{ lastReportingCheckAt: null }, { lastReportingCheckAt: { lt: cutoff } }] }] },
+      AND: [{ OR: [
+        { AND: [
+          { OR: [{ lastSyncAt: null }, { lastSyncAt: { lt: cutoff } }] },
+          { OR: [{ lastSyncAttemptAt: null }, { lastSyncAttemptAt: { lt: cutoff } }] },
+          { OR: [{ lastReportingCheckAt: null }, { lastReportingCheckAt: { lt: cutoff } }] },
+        ] },
+        { platform: "TIKTOK", refreshToken: { not: null },
+          accessTokenExpiresAt: { lte: new Date(Date.now() + refreshWindowMs("TIKTOK")) },
+          AND: [
+            { OR: [{ lastSyncAttemptAt: null }, { lastSyncAttemptAt: { lt: retry } }] },
+            { OR: [{ lastReportingCheckAt: null }, { lastReportingCheckAt: { lt: retry } }] },
+          ],
+        },
+      ] }] },
     select: { id: true, calendarId: true }, orderBy: [{ lastReportingCheckAt: { sort: "asc", nulls: "first" } }, { id: "asc" }], take: 100,
   });
   let queued = 0;

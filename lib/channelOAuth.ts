@@ -1,3 +1,6 @@
+import { metaCommentScopes } from "@/lib/metaCommentPolicy";
+import { metaBusinessManagementScopes } from "@/lib/metaOAuthScopes";
+import { discoverMetaPages } from "@/lib/metaPageDiscovery";
 import { linkedInMessagingConfigured } from "@/lib/linkedin/messagingAccess";
 import {publishingFetch as fetch} from '@/lib/publishing/executionContext';
 import { linkedInMessagingProvider } from "@/lib/linkedin/messagingProvider";
@@ -46,6 +49,7 @@ export function buildChannelAuthorizationUrl({
   redirectUri,
   state,
   codeChallenge,
+  commentPreview = false,
   linkedInPages = false,
   linkedInAnalytics = false,
 }: {
@@ -53,6 +57,7 @@ export function buildChannelAuthorizationUrl({
   redirectUri: string;
   state: string;
   codeChallenge?: string;
+  commentPreview?: boolean;
   linkedInPages?: boolean;
   linkedInAnalytics?: boolean;
 }) {
@@ -65,7 +70,7 @@ export function buildChannelAuthorizationUrl({
   });
 
   if (channel === "facebook") {
-    params.set("scope", "pages_show_list,pages_read_engagement,pages_manage_posts,read_insights,pages_messaging,pages_manage_metadata");
+    params.set("scope", ["pages_show_list,pages_read_engagement,pages_manage_posts,read_insights,pages_messaging,pages_manage_metadata", ...metaBusinessManagementScopes("facebook"), ...metaCommentScopes("facebook", commentPreview)].join(","));
     params.set("auth_type", "rerequest");
     return `https://www.facebook.com/${process.env.META_GRAPH_API_VERSION || "v26.0"}/dialog/oauth?${params}`;
   }
@@ -150,18 +155,9 @@ export async function exchangeChannelCode({
   }), "X");
 }
 
-export async function getFacebookPages(userAccessToken: string) {
-  const version = process.env.META_GRAPH_API_VERSION || "v26.0";
-  const url = new URL(`https://graph.facebook.com/${version}/me/accounts`);
-  url.search = new URLSearchParams({
-    fields: "id,name,access_token",
-    access_token: userAccessToken,
-  }).toString();
-  const result = await readJson<{ data?: { id: string; name: string; access_token: string }[] }>(
-    await fetch(url, { cache: "no-store" }),
-    "Facebook Pages",
-  );
-  return result.data ?? [];
+export async function getFacebookPages(userAccessToken: string, pageHints?: string[]) {
+  const { clientId, clientSecret } = credentials("facebook");
+  return discoverMetaPages(userAccessToken, { appId: clientId, appSecret: clientSecret, pageHints });
 }
 
 export async function getFacebookGrantedPermissions(userAccessToken: string) {

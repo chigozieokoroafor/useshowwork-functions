@@ -101,7 +101,7 @@ export function createExternalPublicationAuthorization(deps:{database:OwnershipD
    const j=(await tx.query(`SELECT phase FROM "PublishingJob" WHERE id=$1 FOR UPDATE`,[job.id])).rows[0];ensure(j?.phase==='EXTERNAL_PENDING','PUBLICATION_ALREADY_RESOLVED');
    const c=(await tx.query(`SELECT *,"expiresAt">clock_timestamp() AS live FROM "PublishingSendCapability" WHERE id=$1 FOR UPDATE`,[handle.id])).rows[0];
    ensure(c.state==='ISSUED'&&c.live&&c.tokenHash===createHash('sha256').update(handle.secret).digest('hex'),'CAPABILITY_EXPIRED_REVOKED_OR_SPENT');
-   const post=(await tx.query(`SELECT platform,"postType",caption,cta,hashtags,"taggedAccounts","linkUrl","tikTokSettings" FROM "CalendarPost" WHERE id=$1`,[job.postId])).rows[0];
+   const post=(await tx.query(`SELECT platform,"postType",caption,cta,hashtags,"taggedAccounts","linkUrl","tikTokSettings",to_jsonb("CalendarPost")->>'instagramOptions' AS "instagramOptions" FROM "CalendarPost" WHERE id=$1`,[job.postId])).rows[0];
    const assets=(await tx.query(`SELECT id,"fileKey","mediaType","displayOrder",to_jsonb(a)->>'objectVersion' AS "objectVersion",to_jsonb(a)->>'contentSha256' AS "contentSha256" FROM "CalendarPostAsset" a WHERE "postId"=$1 ORDER BY "displayOrder",id`,[job.postId])).rows;
    ensure(post&&publishingContentHash(post,assets)===job.contentHash,'SUBMISSION_CONTENT_CHANGED');
    await tx.query(`UPDATE "PublishingSendCapability" SET state='CONSUMED',"consumedAt"=clock_timestamp(),"consumedFenceVersion"=$2,"consumedValidUntil"=LEAST("expiresAt",$3::timestamptz) WHERE id=$1`,[c.id,validated.fenceVersion,validated.validUntil]);

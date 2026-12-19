@@ -2327,6 +2327,7 @@ model SocialAccountMetricSnapshot {
 // independent of CalendarPost/PublishedSocialPost so reporting includes
 // posts published outside Showwork.
 model SocialAccountPost {
+  checkpoints Json?
   commentAutoReplySince DateTime?
   id                 String           @id @default(uuid())
   connection         SocialConnection @relation(fields: [socialConnectionId], references: [id], onDelete: Cascade)
@@ -2428,6 +2429,7 @@ enum PostApprovalStatus {
 }
 
 model CalendarPost {
+  instagramOptions String? @db.Text
   commentAutoReplySince DateTime?
   // Removed from calendars immediately; active provider evidence is retained.
   deletedAt DateTime?

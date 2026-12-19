@@ -42,7 +42,7 @@ function createDatabase() {
 // A generated schema can change while Next's development process retains globals.
 // Reuse the connection pool only when it was built for this schema.
 const schemaSignature = JSON.stringify({
-  canonicalDatasource:canonicalDatasource?createHash('sha256').update(canonicalDatasource).digest('hex'):null,
+  datasource: createHash('sha256').update(canonicalDatasource ?? process.env.DATABASE_URL ?? '').digest('hex'),
   models: Prisma.dmmf.datamodel.models.map(model => ({
     name: model.name,
     fields: model.fields.map(field => ({ name: field.name, type: field.type, kind: field.kind, isList: field.isList, isRequired: field.isRequired })),

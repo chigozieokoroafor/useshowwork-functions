@@ -34,3 +34,46 @@ export function validatePublishContent(platform: SocialPlatform, assets: { media
   const captionLimit = platform === "TIKTOK" ? (videos ? 2200 : 4000) : platform === "LINKEDIN" ? 3000 : platform === "INSTAGRAM" ? 2200 : 63206;
   if (caption.length > captionLimit) throw new Error(`Shorten the caption to ${captionLimit} characters or fewer.`);
 }
+
+export type InstagramOptions = {
+  feed: boolean;
+  frame: string;
+  cover: string;
+  location: string;
+  collaborators: string;
+};
+
+export function instagramOptions(raw?: unknown): InstagramOptions {
+  const defaults = { feed: true, frame: "", cover: "", location: "", collaborators: "" };
+  if (raw == null) return defaults;
+  if (typeof raw !== "string" || raw.length > 1024) throw Error("Invalid Instagram options");
+  const value = JSON.parse(raw);
+  if (!value || Object.keys(value).some(key => !Object.hasOwn(defaults,key))) throw Error("Invalid Instagram options");
+  const opts: InstagramOptions = {...defaults,...value};
+  const {feed,frame,cover,location,collaborators} = opts;
+  if(typeof feed !== "boolean" || [frame,cover,location,collaborators].some(x=>typeof x !== "string")) throw Error("Invalid Instagram options");
+  if(location && !/^\d{1,25}$/.test(location)) throw Error("Use a numeric Facebook place ID");
+  if(frame && (!/^\d{1,3}(\.\d{1,3})?$/.test(frame) || Number(frame)>=900 || cover)) throw Error("Choose a single cover or frame in seconds");
+  const users = collaborators.split(/[\s,]+/).filter(Boolean);
+  if(users.length>3 || users.some(x=>!/^@?[\w.]{1,30}$/.test(x)) || new Set(users.map(x=>x.replace(/^@/,"").toLowerCase())).size!==users.length) throw Error("Choose up to three distinct Instagram usernames");
+  return opts;
+}
+
+// Covers must belong to the approved post. Never accept arbitrary cover URLs.
+export function instagramPlan<T extends {id:string;mediaType:string;fileKey:string}>(raw:unknown, assets:T[], urls:string[]) {
+  const opts = instagramOptions(raw);
+  const cover = assets.findIndex(a=>a.id===opts.cover);
+  if(opts.cover && (cover<0 || assets[cover].mediaType!=="PHOTO" || !/\.jpe?g$/i.test(assets[cover].fileKey) || !urls[cover])) throw Error("Attach a JPEG cover to this Reel");
+  const items = assets.map((asset,i)=>({asset,url:urls[i]})).filter((_,i)=>i!==cover);
+  const reel = items.length===1 && items[0].asset.mediaType==="VIDEO";
+  if(!reel && (opts.frame || opts.cover || !opts.feed)) throw Error("Reel options require a single video");
+  const users = opts.collaborators.split(/[\s,]+/).filter(Boolean).map(x=>x.replace(/^@/,""));
+  const fields = {
+    ...(reel?{share_to_feed:opts.feed}:{}),
+    ...(opts.frame?{thumb_offset:Math.round(Number(opts.frame)*1000)}:{}),
+    ...(opts.cover?{cover_url:urls[cover]}:{}),
+    ...(opts.location?{location_id:opts.location}:{}),
+    ...(users.length?{collaborators:users}:{})
+  };
+  return {items,fields};
+}
