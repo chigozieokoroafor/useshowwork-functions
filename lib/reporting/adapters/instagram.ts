@@ -70,12 +70,12 @@ async function readAccountPosts(accountId: string, token: string, canReadInsight
   for (let page = 0; page < 5; page++) {
     const result = await graphGet<{
       data?: Array<{
-        id: string; caption?: string; media_type?: string; timestamp?: string;
+        id: string; caption?: string; media_type?: string; thumbnail_url?:string; media_url?:string; timestamp?: string;
         permalink?: string; like_count?: number; comments_count?: number;
       }>;
       paging?: { cursors?: { after?: string }; next?: string };
     }>(`/${accountId}/media`, token, {
-      fields: "id,caption,media_type,timestamp,permalink,like_count,comments_count",
+      fields: "id,caption,media_type,thumbnail_url,media_url,timestamp,permalink,like_count,comments_count",
       limit: "100",
       since: String(Math.floor(since.getTime() / 1000)),
       until: String(Math.floor(until.getTime() / 1000)),
@@ -88,6 +88,7 @@ async function readAccountPosts(accountId: string, token: string, canReadInsight
       const comments = typeof media.comments_count === "number" ? media.comments_count : null;
       posts.push({
         platformPostId: media.id,
+        commentThumbnail:media.thumbnail_url??(media.media_type==="VIDEO"?null:media.media_url??null),
         caption: media.caption ?? null,
         postType: media.media_type ?? null,
         publishedAt,

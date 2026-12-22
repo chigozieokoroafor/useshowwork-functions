@@ -136,7 +136,7 @@ export function createPublishingValidationAdapters(deps:ValidationDependencies){
   ensure(viewer.calendarId===s.calendar.id&&viewer.expiresAt>await clock(tx)&&viewer.principalId,'VIEWER_AUTHORITY_DENIED');ensure(!s.post.isAiDraft,'AI_DRAFT_INELIGIBLE');ensure(s.post.internalReviewStatus==='APPROVED','INTERNAL_REVIEW_REQUIRED');
   ensure(!['PUBLISHING','PUBLISHED'].includes(publishingStatus(s.post as any)),'POST_ALREADY_PUBLISHING');
   const busy=(await tx.query(`SELECT 1 FROM "PublishingExternalAttempt" a JOIN "PublishingIntent" i ON i.id=a."intentId" WHERE i."postId"=$1 AND a.outcome IN ('AUTHORIZED','ACCEPTED','UNKNOWN','CONFIRMED') UNION ALL SELECT 1 FROM "PublishingRetryGeneration" a JOIN "PublishingIntent" i ON i.id=a."intentId" WHERE i."postId"=$1 AND a.outcome IN ('AUTHORIZED','ACCEPTED','UNKNOWN','CONFIRMED')`,[input.postId])).rows;
-  ensure(!busy.length,'POST_EXTERNAL_CONFLICT');ensure(s.assets.length||s.post.caption?.trim()&&!['INSTAGRAM','TIKTOK'].includes(s.post.platform),'NOTHING_TO_APPROVE');
+  ensure(!busy.length,'POST_EXTERNAL_CONFLICT');
   return {authority:'VIEWER_APPROVAL' as const,principalId:viewer.principalId,calendarId:s.calendar.id,postId:s.post.id,maySend:false as const};
  }
  return {

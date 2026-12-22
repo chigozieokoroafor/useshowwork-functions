@@ -2,6 +2,7 @@
 // Learn more: https://pris.ly/d/prisma-schema
 
 generator client {
+  previewFeatures = ["driverAdapters", "omitApi"]
   provider      = "prisma-client-js"
   binaryTargets = ["native", "rhel-openssl-3.0.x"]
 }
@@ -1721,6 +1722,7 @@ enum CalendarBillingStatus {
 }
 
 model SocialCalendar {
+  commentPolicy CommentPolicy?
   instagramLoginConnections InstagramLoginConnection[]
   workspaceNotifications WorkspaceNotification[]
   randyConversations WorkspaceRandyConversation[]
@@ -1975,6 +1977,10 @@ enum SocialInboxMessageStatus {
 // Normalized, server-only social account connection. Platform-specific
 // legacy columns remain while existing publishing and admin code migrates.
 model SocialConnection {
+  commentPolls CommentPoll[]
+  commentRevision Int @default(0)
+  commentSyncFailedAt DateTime?
+  commentsSyncedAt DateTime?
   id                           String                        @id @default(uuid())
   calendar                     SocialCalendar                @relation(fields: [calendarId], references: [id], onDelete: Cascade)
   calendarId                   String
@@ -2113,6 +2119,7 @@ model InboxHandoffNotification {
 }
 
 model CalendarLead {
+  postComments SocialPostComment[]
   id                   String                     @id @default(uuid())
   calendar             SocialCalendar             @relation(fields: [calendarId], references: [id], onDelete: Cascade)
   calendarId           String
@@ -2327,6 +2334,7 @@ model SocialAccountMetricSnapshot {
 // independent of CalendarPost/PublishedSocialPost so reporting includes
 // posts published outside Showwork.
 model SocialAccountPost {
+  commentThumbnail String?
   checkpoints Json?
   commentAutoReplySince DateTime?
   id                 String           @id @default(uuid())
@@ -3216,7 +3224,31 @@ model InstagramLoginConnection {
   @@index([accountId])
 }
 
+model PostCommentNote {
+  id String @id @default(uuid())
+  commentId String
+  comment SocialPostComment @relation(fields:[commentId],references:[id],onDelete:Cascade)
+  actorId String
+  body String
+  createdAt DateTime @default(now())
+  @@index([commentId,createdAt])
+}
+
 model SocialPostComment {
+  knowledgeVersion String?
+  contact CommentContact?
+  activity CommentActivity[]
+  assignedTo String?
+  resolvedAt DateTime?
+  replyBy String?
+  automatic Boolean @default(false)
+  hidden Boolean @default(false)
+  liked Boolean @default(false)
+  avatar String?
+  originalUrl String?
+  leadId String?
+  lead CalendarLead? @relation(fields:[leadId],references:[id],onDelete:SetNull)
+  notes PostCommentNote[]
   id                 String           @id @default(uuid())
   socialConnectionId String
   connection         SocialConnection @relation(fields: [socialConnectionId], references: [id], onDelete: Cascade)
@@ -3237,4 +3269,44 @@ model SocialPostComment {
 
   @@unique([socialConnectionId, platformPostId, providerCommentId], map: "SocialPostComment_connection_post_provider_key")
   @@index([socialConnectionId, platformPostId, commentedAt], map: "SocialPostComment_connection_post_commented_idx")
+}
+
+model CommentPolicy {
+  calendarId String @id
+  workspace SocialCalendar @relation(fields:[calendarId],references:[id],onDelete:Cascade)
+  config Json
+  revision Int @default(1)
+  actor String
+  changedAt DateTime @updatedAt
+}
+model CommentPoll {
+  connectionId String
+  connection SocialConnection @relation(fields:[connectionId],references:[id],onDelete:Cascade)
+  postId String
+  nextAt DateTime @default(now()) @db.Timestamptz(6)
+  @@id([connectionId,postId])
+  @@index([nextAt])
+}
+
+model CommentActivity {
+  input String?
+  response String?
+  id String @id @default(uuid())
+  commentId String
+  comment SocialPostComment @relation(fields:[commentId],references:[id],onDelete:Cascade)
+  connectionId String
+  action String
+  reason String
+  actor String?
+  revision Int
+  createdAt DateTime @default(now())
+  @@index([connectionId,createdAt])
+  @@index([commentId,createdAt])
+}
+
+model CommentContact {
+  commentId String @id
+  comment SocialPostComment @relation(fields:[commentId],references:[id],onDelete:Cascade)
+  identity String
+  @@index([identity])
 }

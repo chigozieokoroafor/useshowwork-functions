@@ -15,9 +15,25 @@ function canonicalApplicationDatasource(){
 }
 const canonicalDatasource=canonicalApplicationDatasource();
 
+function sharedOptionsForReports(args: unknown) {
+  const sql = Array.isArray(args) ? args[0]?.text : undefined;
+  return typeof sql === "string" && /^\s*(?:WITH (?:events|payments) AS \(|SELECT to_regclass\()/i.test(sql);
+}
+
 function createDatabase() {
-  const client = new PrismaClient(canonicalDatasource?{datasources:{db:{url:canonicalDatasource}}}:undefined);
+  const shared = process.env.NODE_ENV === "development" && process.env.SHOWWORK_SHARED_DATA_URL;
+  const options: Prisma.PrismaClientOptions | undefined = shared
+    ? require("../scripts/shared-data-client.cjs").sharedOptions()
+    : canonicalDatasource?{datasources:{db:{url:canonicalDatasource}}}:undefined;
+  const client = new PrismaClient(options);
   client.$use(async (params, next) => {
+    if (shared) {
+      const read = params.model && ["findFirst", "findFirstOrThrow", "findUnique", "findUniqueOrThrow",
+        "findMany", "count", "aggregate", "groupBy"].includes(params.action);
+      // Only the fixed admin reporting templates are allowed through the raw-query gate.
+      if (!read && !(params.action === "queryRaw" && sharedOptionsForReports(params.args)))
+        throw new Error("Local preview only allows database reads.");
+    }
     if (params.model === "PaymentRecord" && params.action === "create") {
       let verification = null;
       if (params.args.data.paystackReference) {
@@ -42,7 +58,8 @@ function createDatabase() {
 // A generated schema can change while Next's development process retains globals.
 // Reuse the connection pool only when it was built for this schema.
 const schemaSignature = JSON.stringify({
-  datasource: createHash('sha256').update(canonicalDatasource ?? process.env.DATABASE_URL ?? '').digest('hex'),
+  readOnlyReports: process.env.SHOWWORK_READ_ONLY === "true",
+  datasource: createHash('sha256').update(process.env.SHOWWORK_SHARED_DATA_URL ?? canonicalDatasource ?? process.env.DATABASE_URL ?? '').digest('hex'),
   models: Prisma.dmmf.datamodel.models.map(model => ({
     name: model.name,
     fields: model.fields.map(field => ({ name: field.name, type: field.type, kind: field.kind, isList: field.isList, isRequired: field.isRequired })),

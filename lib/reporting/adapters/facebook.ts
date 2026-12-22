@@ -285,7 +285,7 @@ export const facebookReportingAdapter: SocialReportingAdapter = {
         return [{
           platformPostId: post.id,
           caption: post.message ?? null,
-          postType: "POST",
+          postType: "POST",commentThumbnail:post.full_picture??null,
           publishedAt,
           permalink: post.permalink_url ?? null,
           likes,

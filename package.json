@@ -21,6 +21,7 @@
   "dependencies": {
     "@aws-sdk/client-s3": "^3.658.0",
     "@aws-sdk/s3-request-presigner": "^3.658.0",
+    "@js-temporal/polyfill": "^0.5.1",
     "@netlify/functions": "^5.3.0",
     "@prisma/client": "^5.20.0",
     "bullmq": "^6.3.15",

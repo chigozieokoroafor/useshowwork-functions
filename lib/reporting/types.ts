@@ -40,6 +40,7 @@ export type PublishedPostRef = {
 };
 
 export type SocialAccountPostRecord = {
+  commentThumbnail?: string|null;
   platformPostId: string;
   caption?: string | null;
   postType?: string | null;

@@ -97,7 +97,7 @@ export const tiktokReportingAdapter: SocialReportingAdapter = {
         return [{
           platformPostId: video.id,
           caption: video.video_description || video.title || null,
-          postType: "VIDEO",
+          postType: "VIDEO",commentThumbnail:video.cover_image_url??null,
           publishedAt: new Date(video.create_time * 1000),
           permalink: video.share_url ?? null,
           views: video.view_count ?? null,
@@ -131,7 +131,7 @@ export const tiktokReportingAdapter: SocialReportingAdapter = {
         comment_count?: number;
         share_count?: number;
         title?: string;
-        video_description?: string;
+        cover_image_url?:string;video_description?: string;
       }[] }>(
         "/video/query/?fields=id,create_time,view_count,like_count,comment_count,share_count,title,video_description",
         connection.accessToken,
@@ -174,7 +174,7 @@ async function listReportingVideos(token: string) {
     id: string;
     create_time?: number;
     title?: string;
-    video_description?: string;
+    cover_image_url?:string;video_description?: string;
     share_url?: string;
     view_count?: number;
     like_count?: number;
@@ -189,7 +189,7 @@ async function listReportingVideos(token: string) {
       cursor?: number;
       has_more?: boolean;
     }>(
-      "/video/list/?fields=id,create_time,title,video_description,share_url,view_count,like_count,comment_count,share_count",
+      "/video/list/?fields=id,create_time,title,video_description,share_url,cover_image_url,view_count,like_count,comment_count,share_count",
       token,
       { max_count: 20, ...(cursor ? { cursor } : {}) },
     );

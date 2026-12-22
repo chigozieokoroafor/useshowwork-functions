@@ -1,16 +1,18 @@
+import { parseFollowUpPolicy } from "./followUpPolicy";
+import { hasConversationWorkflow, processInboxResponseDeadlines } from "./conversationWorkflow";
 import { handoffChoice, shouldOfferTeam, withTeamOffer, TEAM_ACKNOWLEDGEMENT } from "./handoffConsent";
 import { sendDurableInboxReply, reconcileStaleInboxSends, findInboxSend } from "./outbound";
 import { maskSensitiveText } from "./safety";
-import { getBusinessKnowledgeContext } from "../knowledge/context";
-import { requiredHandoffReason, handoffSocialConversation } from "./handoff";
-import { deliverHandoffNotifications } from "./handoffNotifications";
-import { consumeCalendarAiGeneration } from "../contentWorkspaceUsage";
-import { canUseCalendarFeature } from "../calendarPermissions";
-import { normalizeReplyProfile } from "./replyProfile";
-import { db } from "../db";
-import { generateSocialInboxAutoReply } from "../openai";
-import { sendSocialInboxMessage, supportsMessaging } from "./registry";
-import { whatsappAutoReplyHandoff } from "./whatsapp";
+import { getBusinessKnowledgeContext } from "@/lib/knowledge/context";
+import { requiredHandoffReason, handoffSocialConversation } from "@/lib/socialMessaging/handoff";
+import { deliverHandoffNotifications } from "@/lib/socialMessaging/handoffNotifications";
+import { consumeCalendarAiGeneration } from "@/lib/contentWorkspaceUsage";
+import { canUseCalendarFeature } from "@/lib/calendarPermissions";
+import { normalizeReplyProfile } from "@/lib/socialMessaging/replyProfile";
+import { db } from "@/lib/db";
+import { generateSocialInboxAutoReply } from "@/lib/openai";
+import { sendSocialInboxMessage, supportsMessaging } from "@/lib/socialMessaging/registry";
+import { whatsappAutoReplyHandoff } from "@/lib/socialMessaging/whatsapp";
 
 const CLAIM_TIMEOUT_MS = 5 * 60 * 1000;
 
@@ -78,11 +80,14 @@ async function processSocialInboxAutoRepliesInternal(messageIds?: string[]) {
       };
       const handoff = async (reason: string) => {
         // Pause first: a persistence failure must never leave automation running.
-        await handoffSocialConversation(inbound.conversationId, reason, controlVersion);
+        const changed = await handoffSocialConversation(inbound.conversationId, reason, controlVersion);
         await retire(reason);
+        return changed.count > 0;
       };
       try {
-        const priorSend = await findInboxSend(inbound.conversationId, `ai:${inbound.id}`);
+        const resuming = inbound.autoReplyHandoffReason === "A teammate asked AI to respond.";
+        const operationKey = resuming ? `ai-resume:${inbound.id}:${inbound.conversation.aiControlVersion}` : `ai:${inbound.id}`;
+        const priorSend = await findInboxSend(inbound.conversationId, operationKey);
         if (priorSend) {
           if (priorSend.state === "SENT") await retire("Automatic reply was already sent.");
           else await handoff("An earlier reply is already tracked. Check its delivery status before replying again.");
@@ -110,23 +115,23 @@ async function processSocialInboxAutoRepliesInternal(messageIds?: string[]) {
         // the team has already responded. The latest message includes the
         // earlier customer messages in its conversation context.
         const targetIndex = inbound.conversation.messages.findIndex(message => message.id === inbound.id);
-        const supersedingMessage = inbound.conversation.messages.find((message, index) =>
+        const supersedingMessage = inbound.conversation.messages.find((message, index) => !message.isImportedHistory &&
           message.id !== inbound.id && (message.platformCreatedAt > inbound.platformCreatedAt || (message.platformCreatedAt.getTime() === inbound.platformCreatedAt.getTime() && (targetIndex === -1 || index < targetIndex))) &&
-          (message.direction === "INBOUND" || ["PENDING", "SENT", "DELIVERED", "READ"].includes(message.status)));
+          (message.direction === "INBOUND" || (message.text !== TEAM_ACKNOWLEDGEMENT && ["PENDING", "SENT", "DELIVERED", "READ"].includes(message.status))));
         if (supersedingMessage) {
           await db.socialLeadMessage.update({ where: { id: inbound.id }, data: { autoReplyHandledAt: new Date(), autoReplyClaimedAt: null, autoReplyHandoffReason: supersedingMessage.direction === "OUTBOUND" ? "This conversation already received a reply." : "A newer customer message superseded this reply." } });
           summary.handedOff++;
           continue;
         }
-        const latestOutbound = inbound.conversation.messages.find(message => message.direction === "OUTBOUND" && ["SENT", "DELIVERED", "READ"].includes(message.status));
+        const latestOutbound = inbound.conversation.messages.find(message => !message.isImportedHistory && message.direction === "OUTBOUND" && ["SENT", "DELIVERED", "READ"].includes(message.status));
         const choice = handoffChoice(inbound.text, {offeredAt:control.aiHandoffOfferedAt, offerMessageId:control.aiHandoffOfferMessageId, latestOutboundId:latestOutbound?.id});
         if (detectedHandoff || choice === "yes") {
           const reason = detectedHandoff || "The customer accepted an offer to speak with the team.";
-          await handoff(reason);
-          if (inbound.conversation.connection && supportsMessaging(inbound.conversation.platform)) {
+          const handedOff = await handoff(reason);
+          if (handedOff && inbound.conversation.connection && supportsMessaging(inbound.conversation.platform)) {
             const acknowledgement = TEAM_ACKNOWLEDGEMENT;
             const operation = await sendDurableInboxReply({
-              conversationId: inbound.conversationId, operationKey: `ai:${inbound.id}`, text: acknowledgement, isAiGenerated: false,
+              conversationId: inbound.conversationId, operationKey, text: acknowledgement, isAiGenerated: false,
               beforeSend: async () => {
                 const latest = await db.socialLeadConversation.findUniqueOrThrow({ where: { id: inbound.conversationId }, select: { aiControlVersion: true, aiPausedAt: true } });
                 const settings = await db.socialInboxSettings.findUnique({ where: { calendarId }, select: { aiAutoReplyEnabled: true } });
@@ -147,9 +152,14 @@ async function processSocialInboxAutoRepliesInternal(messageIds?: string[]) {
           text: message.text.slice(0, 2000),
           createdAt: message.platformCreatedAt.toISOString(),
         }));
-        const replySettings = await db.socialInboxSettings.findUnique({ where: { calendarId }, select: { aiAutoReplyInstructions: true, aiReplyProfile: true } });
+        const replySettings = await db.socialInboxSettings.findUnique({ where: { calendarId }, select: { aiAutoReplyInstructions: true, aiReplyProfile: true, followUpPolicy: true } });
         const quota = await consumeCalendarAiGeneration(calendarId);
         if (!quota.allowed) {
+          if (hasConversationWorkflow(inbound.conversation.platform)) {
+            await handoff("The workspace has used its AI reply allowance. A teammate needs to respond.");
+            summary.handedOff++;
+            continue;
+          }
           // Exhaustion pauses the queue without retiring messages or consuming retry attempts.
           await db.socialLeadMessage.update({ where: { id: inbound.id }, data: {
             autoReplyClaimedAt: null, autoReplyAttemptCount: { decrement: 1 },
@@ -166,12 +176,18 @@ async function processSocialInboxAutoRepliesInternal(messageIds?: string[]) {
           participantName: inbound.conversation.participantName,
           conversation: recent,
           latestInbound: inbound.text.slice(0, 3000),
+          detectFollowUp: !!parseFollowUpPolicy(replySettings?.followUpPolicy)?.enabled && hasConversationWorkflow(inbound.conversation.platform),
           teamOfferPending: !!control.aiHandoffOfferedAt && choice !== "no",
           teamOfferDeclined: choice === "no" || !!(control.aiHandoffDeclinedAt && Date.now() - control.aiHandoffDeclinedAt.getTime() < 24 * 60 * 60_000),
         });
         generationMs = Date.now() - generationStartedAt;
         if (!inbound.conversation.connection || !supportsMessaging(inbound.conversation.platform)) {
           await retire("This channel cannot currently deliver a reply. Check its connection.");
+          continue;
+        }
+        if (hasConversationWorkflow(inbound.conversation.platform) && (!generated.shouldReply || !generated.replyText)) {
+          await handoff(generated.handoffReason || "AI could not answer this enquiry. A teammate needs to respond.");
+          summary.handedOff++;
           continue;
         }
         const offerHandoff = shouldOfferTeam({offeredAt:control.aiHandoffOfferedAt,declinedAt:choice === "no" ? new Date() : control.aiHandoffDeclinedAt,aiReplyCount:inbound.conversation.messages.filter(message => message.direction === "OUTBOUND" && message.isAiGenerated && ["SENT","DELIVERED","READ"].includes(message.status)).length + 1,needsHelp:generated.handoffNeeded || !generated.shouldReply || !generated.replyText});
@@ -198,7 +214,7 @@ async function processSocialInboxAutoRepliesInternal(messageIds?: string[]) {
         }
         // Re-read after generation: staff takeover/resume invalidates an in-flight draft.
         const beforeSend = await db.socialLeadConversation.findUniqueOrThrow({ where: { id: inbound.conversationId }, select: { aiPausedAt: true, aiControlVersion: true } });
-        const newerMessage = await db.socialLeadMessage.findFirst({ where: { conversationId: inbound.conversationId, id: { not: inbound.id }, createdAt: { gt: inbound.createdAt }, OR: [{ direction: "INBOUND" }, { direction: "OUTBOUND", status: { in: ["PENDING", "SENT", "DELIVERED", "READ"] } }] }, select: { id: true } });
+        const newerMessage = await db.socialLeadMessage.findFirst({ where: { conversationId: inbound.conversationId, id: { not: inbound.id }, isImportedHistory: false, createdAt: { gt: inbound.createdAt }, OR: [{ direction: "INBOUND" }, { direction: "OUTBOUND", text: { not: TEAM_ACKNOWLEDGEMENT }, status: { in: ["PENDING", "SENT", "DELIVERED", "READ"] } }] }, select: { id: true } });
         if (beforeSend.aiPausedAt || beforeSend.aiControlVersion !== control.aiControlVersion || newerMessage) {
           await retire("Conversation changed while the reply was being prepared; this draft was cancelled.");
           summary.handedOff++;
@@ -207,11 +223,11 @@ async function processSocialInboxAutoRepliesInternal(messageIds?: string[]) {
         sendAttempted = true;
         const deliveryStartedAt = Date.now();
         const operation = await sendDurableInboxReply({
-          conversationId: inbound.conversationId, operationKey: `ai:${inbound.id}`, text: replyText, isAiGenerated: true, handoffOffer: offerHandoff, expectedControlVersion: control.aiControlVersion,
+          conversationId: inbound.conversationId, operationKey, text: replyText, isAiGenerated: true, followUpAnchorId: generated.handoffNeeded ? undefined : inbound.id, followUpIntent: generated.followUpIntent, handoffOffer: offerHandoff, expectedControlVersion: control.aiControlVersion,
           beforeSend: async () => {
             const latest = await db.socialLeadConversation.findUniqueOrThrow({ where: { id: inbound.conversationId }, select: { aiPausedAt: true, aiControlVersion: true } });
             const settings = await db.socialInboxSettings.findUnique({ where: { calendarId }, select: { aiAutoReplyEnabled: true } });
-            const newer = await db.socialLeadMessage.findFirst({ where: { conversationId: inbound.conversationId, id: { not: inbound.id }, createdAt: { gt: inbound.createdAt }, OR: [{ direction: "INBOUND" }, { direction: "OUTBOUND", isAiGenerated: false, status: { in: ["SENT", "DELIVERED", "READ"] } }] }, select: { id: true } });
+            const newer = await db.socialLeadMessage.findFirst({ where: { conversationId: inbound.conversationId, id: { not: inbound.id }, isImportedHistory: false, createdAt: { gt: inbound.createdAt }, OR: [{ direction: "INBOUND" }, { direction: "OUTBOUND", text: { not: TEAM_ACKNOWLEDGEMENT }, isAiGenerated: false, status: { in: ["SENT", "DELIVERED", "READ"] } }] }, select: { id: true } });
             return !latest.aiPausedAt && latest.aiControlVersion === control.aiControlVersion && !newer && !!settings?.aiAutoReplyEnabled && await canUseCalendarFeature(calendarId, "aiAutoReplies");
           },
           send: () => sendSocialInboxMessage({ connection: inbound.conversation.connection!, conversationId: inbound.conversation.providerConversationId, instagramPageId: inbound.conversation.calendar.instagramPageId, recipientId: inbound.conversation.participantPlatformId, text: replyText, offerHandoff }),
@@ -259,6 +275,19 @@ export async function processSocialInboxAutoReply(messageId: string) {
 }
 
 export async function processSocialInboxAutoReplies(messageIds?: string[]) {
-  try { return await processSocialInboxAutoRepliesInternal(messageIds); }
-  finally { await deliverHandoffNotifications().catch(() => console.error("Inbox handoff email queue could not run; scheduled worker will retry.")); }
+  try {
+    if (messageIds) return await processSocialInboxAutoRepliesInternal(messageIds);
+    const [summary, comments] = await Promise.all([
+      processSocialInboxAutoRepliesInternal(),
+      import("@/lib/socialComments/worker").then(m => m.processCommentAutomation()).catch(() => {
+        console.error("Comment automation worker failed.");
+        return { checked: 0, failed: 1 };
+      }),
+    ]);
+    return { ...summary, comments };
+  }
+  finally {
+    if (!messageIds) await processInboxResponseDeadlines().catch(() => console.error("Inbox response deadline processing failed."));
+    await deliverHandoffNotifications().catch(() => console.error("Inbox handoff email queue could not run; scheduled worker will retry."));
+  }
 }
