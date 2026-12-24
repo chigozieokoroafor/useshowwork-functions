@@ -14,6 +14,9 @@ export async function runAiWorker(signal?: AbortSignal) {
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
   console.log("AI_WORKER_STARTED");
+  const refresh = process.env.SHOWWORK_OCCASIONS_ENABLED==="true"
+    ? import("../../lib/occasions/worker").then(mod=>mod.runOccasionWorker(stop.signal))
+    : undefined;
   try {
     while (!stop.signal.aborted) {
       try {
@@ -40,6 +43,8 @@ export async function runAiWorker(signal?: AbortSignal) {
       await delay(2000, undefined, { signal: stop.signal }).catch(() => {});
     }
   } finally {
+    stop.abort();
+    await refresh;
     process.off("SIGTERM", shutdown);
     process.off("SIGINT", shutdown);
     signal?.removeEventListener("abort", shutdown);

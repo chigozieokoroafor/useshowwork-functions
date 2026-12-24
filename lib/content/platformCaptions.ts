@@ -8,13 +8,14 @@ type SharedCaptionSeed = Caption & {
     contentUnit: number;
     platform: string;
     sourcePlatform: string;
+    hook?: string; objective?: string; targetAudience?: string; keyMessage?: string; creativeDirection?: string;
     concept: string;
     format: string;
 };
 
 export async function writePlatformCaptions(
     call: CreativeModel,
-    context: { evidence: string; managerRequest: string },
+    context: { publication?: unknown; previousMessaging?: unknown; business?: string; evidence: string; managerRequest: string },
     seeds: SharedCaptionSeed[],
     concurrency?: number,
 ) {

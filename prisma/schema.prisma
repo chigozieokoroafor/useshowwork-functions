@@ -1722,6 +1722,7 @@ enum CalendarBillingStatus {
 }
 
 model SocialCalendar {
+  occasionPreference OccasionPreference?
   commentPolicy CommentPolicy?
   instagramLoginConnections InstagramLoginConnection[]
   workspaceNotifications WorkspaceNotification[]
@@ -2990,6 +2991,7 @@ model CalendarTeamActivity {
 }
 
 model AiGenerationJob {
+  updatedAt   DateTime @default(now()) @updatedAt
   id          String    @id
   calendarId  String
   creatorId   String
@@ -3309,4 +3311,50 @@ model CommentContact {
   comment SocialPostComment @relation(fields:[commentId],references:[id],onDelete:Cascade)
   identity String
   @@index([identity])
+}
+
+model EngageModelSetting {
+  id    String @id
+  model String
+}
+
+model EngageAiUsage {
+  id           String @id @default(uuid())
+  calendarId   String
+  platform     String
+  mode         String
+  model        String
+  inputTokens  Int?
+  cachedTokens Int?
+  outputTokens Int?
+  costNanoUsd  BigInt?
+  latencyMs    Int
+  status       Int
+  createdAt    DateTime @default(now())
+
+  @@index([calendarId, createdAt])
+}
+
+model OccasionPreference {
+  calendarId String @id
+  calendar SocialCalendar @relation(fields: [calendarId], references: [id], onDelete: Cascade)
+  market String
+  preferences Json
+  updatedAt DateTime @updatedAt
+  @@index([market])
+}
+
+// Shared public evidence only. No tenant documents or generated copy.
+model OccasionCache {
+  market String
+  year Int
+  events Json @default("[]")
+  refreshedAt DateTime?
+  nextCheck DateTime @default(now())
+  researchedAt DateTime?
+  lease String?
+  status String @default("pending")
+  failures Int @default(0)
+  @@id([market, year])
+  @@index([nextCheck])
 }

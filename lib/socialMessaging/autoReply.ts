@@ -2,7 +2,7 @@ import { parseFollowUpPolicy } from "./followUpPolicy";
 import { hasConversationWorkflow, processInboxResponseDeadlines } from "./conversationWorkflow";
 import { handoffChoice, shouldOfferTeam, withTeamOffer, TEAM_ACKNOWLEDGEMENT } from "./handoffConsent";
 import { sendDurableInboxReply, reconcileStaleInboxSends, findInboxSend } from "./outbound";
-import { maskSensitiveText } from "./safety";
+import { replyKnowledgeQuery } from "./conversationCare";
 import { getBusinessKnowledgeContext } from "@/lib/knowledge/context";
 import { requiredHandoffReason, handoffSocialConversation } from "@/lib/socialMessaging/handoff";
 import { deliverHandoffNotifications } from "@/lib/socialMessaging/handoffNotifications";
@@ -125,8 +125,7 @@ async function processSocialInboxAutoRepliesInternal(messageIds?: string[]) {
         }
         const latestOutbound = inbound.conversation.messages.find(message => !message.isImportedHistory && message.direction === "OUTBOUND" && ["SENT", "DELIVERED", "READ"].includes(message.status));
         const choice = handoffChoice(inbound.text, {offeredAt:control.aiHandoffOfferedAt, offerMessageId:control.aiHandoffOfferMessageId, latestOutboundId:latestOutbound?.id});
-        if (detectedHandoff || choice === "yes") {
-          const reason = detectedHandoff || "The customer accepted an offer to speak with the team.";
+        const transferToStaff = async (reason:string) => {
           const handedOff = await handoff(reason);
           if (handedOff && inbound.conversation.connection && supportsMessaging(inbound.conversation.platform)) {
             const acknowledgement = TEAM_ACKNOWLEDGEMENT;
@@ -141,13 +140,17 @@ async function processSocialInboxAutoRepliesInternal(messageIds?: string[]) {
             });
             if (operation.state === "UNCONFIRMED") summary.failed++;
           }
+        };
+        if (detectedHandoff || choice === "yes") {
+          const reason = detectedHandoff || "The customer accepted an offer to speak with the team.";
+          await transferToStaff(reason);
           summary.handedOff++;
           continue;
         }
         if (choice === "no") {
           await db.socialLeadConversation.updateMany({where:{id:inbound.conversationId,aiControlVersion:control.aiControlVersion,aiPausedAt:null},data:{aiHandoffOfferedAt:null,aiHandoffOfferMessageId:null,aiHandoffDeclinedAt:new Date()}});
         }
-        const recent = [...inbound.conversation.messages].reverse().map((message) => ({
+        const recent = [...inbound.conversation.messages].reverse().filter(m => m.direction === "INBOUND" || !m.status || ["SENT","DELIVERED","READ"].includes(m.status)).map((message) => ({
           direction: message.direction,
           text: message.text.slice(0, 2000),
           createdAt: message.platformCreatedAt.toISOString(),
@@ -168,8 +171,9 @@ async function processSocialInboxAutoRepliesInternal(messageIds?: string[]) {
         }
         const generationStartedAt = Date.now();
         const generated = await generateSocialInboxAutoReply({
+          calendarId,
           clientName: inbound.conversation.calendar.clientName,
-          businessSummary: await getBusinessKnowledgeContext(calendarId, maskSensitiveText(recent.map(m => m.text).join("\n") + "\n" + inbound.text), "reply"),
+          businessSummary: await getBusinessKnowledgeContext(calendarId, replyKnowledgeQuery(inbound.text, recent), "reply"),
           instructions: replySettings?.aiAutoReplyInstructions ?? null,
           profile: normalizeReplyProfile(replySettings?.aiReplyProfile),
           platform: inbound.conversation.platform,
@@ -185,12 +189,17 @@ async function processSocialInboxAutoRepliesInternal(messageIds?: string[]) {
           await retire("This channel cannot currently deliver a reply. Check its connection.");
           continue;
         }
+        if (hasConversationWorkflow(inbound.conversation.platform) && generated.requiresStaff && generated.shouldReply && generated.replyText) {
+          await transferToStaff(generated.handoffReason || "A teammate needs to complete this request.");
+          summary.handedOff++;
+          continue;
+        }
         if (hasConversationWorkflow(inbound.conversation.platform) && (!generated.shouldReply || !generated.replyText)) {
           await handoff(generated.handoffReason || "AI could not answer this enquiry. A teammate needs to respond.");
           summary.handedOff++;
           continue;
         }
-        const offerHandoff = shouldOfferTeam({offeredAt:control.aiHandoffOfferedAt,declinedAt:choice === "no" ? new Date() : control.aiHandoffDeclinedAt,aiReplyCount:inbound.conversation.messages.filter(message => message.direction === "OUTBOUND" && message.isAiGenerated && ["SENT","DELIVERED","READ"].includes(message.status)).length + 1,needsHelp:generated.handoffNeeded || !generated.shouldReply || !generated.replyText});
+        const offerHandoff = shouldOfferTeam({offeredAt:control.aiHandoffOfferedAt,declinedAt:choice === "no" ? new Date() : control.aiHandoffDeclinedAt,needsHelp:generated.handoffNeeded || !generated.shouldReply || !generated.replyText});
         const helpfulText = generated.shouldReply && generated.replyText ? generated.replyText : "I can’t complete this request here. A member of our team needs to handle the next step and can respond in this conversation when available.";
         const replyText = offerHandoff ? withTeamOffer(helpfulText) : helpfulText;
         const latestSettings = await db.socialInboxSettings.findUnique({ where: { calendarId }, select: { aiAutoReplyEnabled: true } });

@@ -1,3 +1,5 @@
+import { marketingResearch } from "./marketingResearch";
+import type { ResearchFeedback } from "./researchPlan";
 import { workspaceAiOwnerSelect } from "@/lib/contentWorkspaceUsage";
 import { isFreeWorkspaceTrial } from "@/lib/contentWorkspacePolicy";
 import { sourceAllowed, type ResearchPlan } from "./researchPlan";
@@ -79,6 +81,17 @@ export async function getBusinessKnowledgeContext(calendarId: string, query: str
     where: { calendarId, status: "SUCCEEDED", sourceHash: hash, completedAt: { gte: new Date(Date.now() - 30 * 86400000) } },
     orderBy: { completedAt: "desc" },
   });
+  if (purpose === "content") {
+    const plan = calendar?.researchPlan as ResearchPlan | null;
+    const preferences = [plan?.audience, plan?.priorities, plan?.goal].filter(v => typeof v === "string" && v.trim());
+    // Keep preferences outside business evidence and never expose raw feedback notes.
+    const research = marketingResearch(run?.result as Parameters<typeof marketingResearch>[0],
+      run?.excludedFindingIds ?? [], plan?.excludedDomains ?? [], run?.findingFeedback as ResearchFeedback | null);
+    const occasions = process.env.SHOWWORK_OCCASIONS_ENABLED === "true"
+      ? await (await import("../occasions/context")).occasionContext(calendarId, request.publicationDates ?? [], plan?.excludedDomains ?? [])
+      : "";
+    return occasions + context + research + (preferences.length ? "\n\nEXTERNAL RESEARCH — workspace audience and focus preferences only, not factual evidence: " + JSON.stringify(preferences) : "");
+  }
   const result = run?.result as { findings?: { id: string; title: string; learning: string; application: string; sourceUrls: string[] }[] } | null;
   const findings = result?.findings?.filter(f => !(run?.excludedFindingIds ?? []).includes(f.id) && Array.isArray(f.sourceUrls) && f.sourceUrls.some(url => sourceAllowed(url, (calendar?.researchPlan as ResearchPlan | null)?.excludedDomains ?? []))).map(f => ({ ...f, sourceUrls: f.sourceUrls.filter(url => sourceAllowed(url, (calendar?.researchPlan as ResearchPlan | null)?.excludedDomains ?? [])) })) ?? [];
   if (findings.length) context += `\n\nEXTERNAL RESEARCH — hypotheses and market findings for context, not verified business facts. Observed analytics and documented facts take precedence. Cite the sources when discussing these findings:\n${JSON.stringify(findings).slice(0, 14000)}`;

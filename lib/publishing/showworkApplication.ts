@@ -1,3 +1,8 @@
+import { marketingQuery, postMarketingQuery } from "@/lib/content/editorial";
+import { notifyCalendarWorkflow } from "../calendarWorkflowEmails";
+import { recentContentMemory } from "@/lib/content/creativeGeneration";
+import { notifyInternalReview } from "../calendarReviewNotifications";
+import { getBusinessKnowledgeContext } from "@/lib/knowledge/context";
 import {createShowworkPublishingAccounts} from './showworkPublishingAccounts';
 /** Actual application policy services, explicitly composed; no bootstrap on import. */
 import {getCurrentCreator,verifyViewerTokenClaims,hashPassword,verifyPassword,verifyCreatorSessionClaims} from '../auth';
@@ -51,7 +56,7 @@ export function createShowworkPublishingApplication(input:{
   const token=await input.database.transaction(async tx=>(await tx.query(`SELECT "accessToken" FROM "SocialConnection" WHERE id=$1 AND status='CONNECTED' AND "platformAccountId"=$2`,[bound.connectionId,accountId])).rows[0]?.accessToken);if(!token)throw Error('ACCOUNT_DISCONNECTED');
   await coordination.reserveSpacing('TIKTOK:'+accountId+':creator',3100);return accountIO(()=>queryTikTokCreatorInfo(token));
  });
- const actions=createCanonicalApplicationActions({...input.actions,authorizeCreatorDeletion,database:input.database,policy,creatorInfo,hashViewerPassword:input.actions.hashViewerPassword??hashPassword,validateUsage:input.actions.validateUsage??validateCanonicalWorkspaceUsage,generateContent:input.actions.generateContent??(async request=>generateContentCalendar(request as Parameters<typeof generateContentCalendar>[0])),regenerateContent:input.actions.regenerateContent??(async request=>regeneratePost(request as Parameters<typeof regeneratePost>[0]))});
+ const actions=createCanonicalApplicationActions({...input.actions,authorizeCreatorDeletion,database:input.database,policy,creatorInfo,hashViewerPassword:input.actions.hashViewerPassword??hashPassword,validateUsage:input.actions.validateUsage??validateCanonicalWorkspaceUsage,generateContent:input.actions.generateContent??(async request=>generateContentCalendar({ ...request, recentContent: await recentContentMemory(String(request.calendarId)), businessSummary: await getBusinessKnowledgeContext(String(request.calendarId), marketingQuery(request.campaignObjective, request.customInstructions), "content", { publicationDates:[request.startDate,request.endDate], platforms: request.platforms as string[] | undefined, contentStrategy: request.contentStrategy as string | undefined }) } as Parameters<typeof generateContentCalendar>[0])),regenerateContent:input.actions.regenerateContent??(async request=>regeneratePost({ ...request, recentContent: await recentContentMemory(String(request.calendarId),String(request.postId)), businessSummary: await getBusinessKnowledgeContext(String(request.calendarId), postMarketingQuery(request.currentPost, request.instruction), "content", {publicationDates:[(request.currentPost as {postDate?:string})?.postDate]}) } as Parameters<typeof regeneratePost>[0]))});
  const resolveCalendar=async(request:Request,params:Record<string,string>)=>{
   if(params.id)return params.id;
   const slug=params.slug??new URL(request.url).pathname.match(/\/social-calendar\/([^/]+)\//)?.[1];
@@ -64,10 +69,14 @@ export function createShowworkPublishingApplication(input:{
   if(entrypoint!=='app/dashboard/billing/page.tsx#BillingPage@23'||!input.nativePolicy)throw Error('UNREVIEWED_NATIVE_READ_HANDLER');
   nativePolicyHandlers![entrypoint]=(...args:any[])=>withNativeApplicationContext({database:readOnlyApplicationDatabase(input.nativePolicy!.prisma),billingFetch:async(request,init)=>{const url=new URL(typeof request==='string'?request:request instanceof Request?request.url:String(request));if(url.hostname!=='api.paystack.co'||url.protocol!=='https:'||(init?.method??'GET')!=='GET')throw Error('READ_ONLY_BILLING_HTTP_REQUIRED');return input.nativePolicy!.billingFetch(request,{...init,redirect:'error',signal:AbortSignal.timeout(15000)});}},()=>handler(...args));
  }
- const application=createDisabledCanonicalApplication({database:input.database,worker:input.worker,actions,resolveCalendar,publicUrlFor,nativePolicyHandlers,serverOperationId:async()=>{const id=(await headers()).get('idempotency-key');if(!id)throw Error('Stable operation ID required');return id;},
+ const application=createDisabledCanonicalApplication({
+  notifyCalendarWorkflow:event=>notifyCalendarWorkflow(event,(sql,args)=>input.database.transaction(tx=>tx.query(sql,args)),input.nativePolicy?.notify,!!input.nativePolicy?.notify),
+  notifyInternalReview:event=>notifyInternalReview(event,(sql,args)=>input.database.transaction(tx=>tx.query(sql,args)),input.nativePolicy?.notify,!!input.nativePolicy?.notify),
+  database:input.database,worker:input.worker,actions,resolveCalendar,publicUrlFor,nativePolicyHandlers,serverOperationId:async()=>{const id=(await headers()).get('idempotency-key');if(!id)throw Error('Stable operation ID required');return id;},
   authenticateCreator:async()=>{const creator=await currentCreator();return creator?{id:creator.id}:null;},
   confirmCreatorDeletion:async(actor,password)=>{const creator=await currentCreator();return creator?.id===actor&&typeof password==='string'&&await verifyPassword(password,creator.passwordHash)?{passwordHash:creator.passwordHash}:null;},
   authenticateCron:async value=>{const supplied=value instanceof Request?value.headers.get('authorization'):(value as {headers?:Record<string,string>})?.headers?.authorization;return supplied===`Bearer ${input.cronSecret}`;},
+  viewerIdentity:verifyViewerTokenClaims,
   viewerCredential:async request=>{const id=await resolveCalendar(request,{}),name=`calendar_viewer_${id}=`;return (request.headers.get('cookie')??'').split(';').map(p=>p.trim()).find(p=>p.startsWith(name))?.slice(name.length)??'';},
   verifyUpload:input.verifyUpload??(input.storage?createCanonicalShowworkUploadVerifier({database:input.database,storage:input.storage}):async()=>{throw Error('IMMUTABLE_STORAGE_ADAPTER_REQUIRED');}),
  },{host:input.host,publishingEnabled:false});

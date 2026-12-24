@@ -39,7 +39,7 @@ export function parseFollowUpPolicy(value: unknown): FollowUpPolicy | null {
 }
 
 export function optsOutOfFollowUps(text: string) {
-  return /^\s*(?:stop|unsubscribe|opt[ -]?out)\s*[.!]?\s*$/i.test(text) ||
+  return /\b(?:no (?:more |need (?:to |for )?)?(?:follow[ -]?ups?|reminders?|messages?)|(?:don['’]?t|do not|please stop|stop) (?:follow[ -]?up|send (?:me )?(?:any )?(?:reminders?|follow[ -]?ups?)|reach out|text me|ping me|check (?:back|in))|leave me alone|unsubscribe|opt[ -]?out)\b/i.test(text) || /^\s*(?:stop|unsubscribe|opt[ -]?out)\s*[.!]?\s*$/i.test(text) ||
     /\b(?:stop (?:following up|messaging me|contacting me)|don['’]?t (?:message|contact|follow up with) me|do not (?:message|contact|follow up with) me|remove me from)\b/i.test(text);
 }
 
@@ -61,9 +61,9 @@ export function classifyFollowUp(customer: string, reply: string, intent?: Follo
 }
 
 export function followUpText(kind: string, step = 1): string {
-  if (step === 2) return "Hi! Is there anything else you’d like to know before deciding? Happy to help.";
-  if (step >= 3) return "I’ll leave it here for now. If you have any questions later, feel free to message us.";
-  if (kind === "quotation") return "Hi! Did you get a chance to review the quote we shared? Happy to answer any questions.";
-  if (kind === "pricing") return "Hi! Just checking whether you have any questions about the pricing we shared.";
-  return "Hi! Just checking whether you’re still interested. Happy to help if you have any questions.";
+  if (step === 2) return "Would a quick comparison help you decide?";
+  if (step >= 3) return "I’ll leave it here for now. We can pick this up whenever you’re ready.";
+  if (kind === "quotation") return "Does the quote cover what you had in mind?";
+  if (kind === "pricing") return "How does that price fit your budget?";
+  return "Are you still considering this?";
 }

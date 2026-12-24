@@ -1,4 +1,5 @@
 export interface RetrievalRequest {
+  publicationDates?: unknown[];
   instructions?: string;
   platforms?: readonly string[];
   audience?: string;

@@ -77,6 +77,7 @@ export async function getCalendarReportingData(
             postType: true,
             publishedAt: true,
             permalink: true,
+            commentThumbnail: true,
             views: true,
             reach: true,
             impressions: true,
@@ -199,6 +200,9 @@ export async function getCalendarReportingData(
     postType: post.postType,
     publishedAt: post.publishedAt.toISOString(),
     permalink: post.permalink,
+    thumbnailUrl: includeSyncErrors
+      ? post.commentThumbnail ?? null
+      : null,
     views: post.views,
     reach: post.reach,
     impressions: post.impressions,
@@ -253,7 +257,7 @@ export async function getCalendarReportingData(
   const comparisonAccounts = connections.map(connection => {
     const merged = new Map(connection.accountPosts.map(post => [post.platformPostId, post]));
     for (const post of accountPosts.filter(post => post.connectionId === connection.id)) {
-      merged.set(post.platformPostId, { ...merged.get(post.platformPostId), ...post, checkpoints: post.checkpoints ?? null, publishedAt: new Date(post.publishedAt), metricsUpdatedAt: post.metricsUpdatedAt ? new Date(post.metricsUpdatedAt) : null });
+      merged.set(post.platformPostId, { ...merged.get(post.platformPostId), ...post, commentThumbnail: merged.get(post.platformPostId)?.commentThumbnail ?? null, checkpoints: post.checkpoints ?? null, publishedAt: new Date(post.publishedAt), metricsUpdatedAt: post.metricsUpdatedAt ? new Date(post.metricsUpdatedAt) : null });
     }
     return { ...connection, accountPosts: [...merged.values()] };
   });
@@ -292,6 +296,9 @@ export async function getCalendarReportingData(
       lastSyncAttemptAt: connection.lastSyncAttemptAt,
       lastSyncAt: connection.lastSyncAt,
       ...(includeSyncErrors ? { lastSyncError: "lastSyncError" in connection ? connection.lastSyncError : null } : {}),
+      ...(advancedAccess ? { previousObservations: connection.accountMetricSnapshots
+        .filter(snapshot => snapshot.snapshotDate >= previousStart && snapshot.snapshotDate <= previousEnd)
+        .map(({ snapshotDate, reach, followers }) => ({ snapshotDate, reach, followers })) } : {}),
       accountMetricSnapshots: connection.accountMetricSnapshots.filter(snapshot => snapshot.snapshotDate >= start).slice(0, advancedAccess ? undefined : 1),
     })),
     posts: posts.filter(post => post.connection && currentIds.has(post.connection.id)).map((post) => ({

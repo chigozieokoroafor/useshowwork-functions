@@ -9,13 +9,12 @@ export function handoffChoice(text: string, input: { offeredAt?: Date | null; of
   if (/^(?:no|no thanks|no thank you|no keep helping|not now|keep helping|continue helping)$/.test(answer)) return "no";
   return null;
 }
-export function shouldOfferTeam(input: { offeredAt?: Date | null; declinedAt?: Date | null; aiReplyCount: number; needsHelp: boolean; now?: number }) {
+export function shouldOfferTeam(input: { offeredAt?: Date | null; declinedAt?: Date | null; needsHelp: boolean; now?: number }) {
   const now = input.now ?? Date.now();
   if (input.declinedAt && now - input.declinedAt.getTime() < DAY) return false;
   if (input.offeredAt && now - input.offeredAt.getTime() < DAY) return false;
-  return input.needsHelp || input.aiReplyCount >= 3;
+  return input.needsHelp;
 }
 export function withTeamOffer(text: string) {
   return `${text.trim()}${text.trim() ? "\n\n" : ""}${TEAM_OFFER_TEXT}`;
 }
-

@@ -1,3 +1,6 @@
+import { marketingQuery } from "@/lib/content/editorial";
+import { isFreeWorkspaceTrial } from "@/lib/contentWorkspacePolicy";
+import { trialAiCreditNotice, trialBulkGenerationNotice, trialContentDraftCost, WORKSPACE_TRIAL_MAX_DRAFTS, WORKSPACE_TRIAL_INSTRUCTION_LIMIT } from "@/lib/contentWorkspaceEntitlements";
 import { notifyCalendarWorkflow } from "@/lib/calendarWorkflowEmails";
 import { brandPersonalityDocumentId } from "@/lib/knowledge/brandPersonality";
 import { databaseUnavailable } from "@/lib/databaseAvailability";
@@ -15,7 +18,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { db } from "@/lib/db";
 import { hasCalendarPermission } from "@/lib/calendarPermissions";
-import { consumeAiGeneration, refundAiGeneration, getContentWorkspacePlan } from "@/lib/contentWorkspaceUsage";
+import { consumeAiGeneration, getContentWorkspacePlan } from "@/lib/contentWorkspaceUsage";
 import { generateContentCalendar } from "@/lib/openai";
 import type { Prisma, SocialPlatform } from "@prisma/client";
 
@@ -111,26 +114,21 @@ export async function generateCalendarDrafts(req: NextRequest, { params }: { par
     }, { status: 503 });
   }
 
-  const { drafts: expectedDrafts } = generationCount(
-    startDate,
-    endDate,
-    typeof postsPerWeek === "number" ? postsPerWeek : 3,
-    platforms as string[],
-    contentStrategy as string | undefined,
-    contentGroups as string[][] | undefined
-  );
-  const creditCost = expectedDrafts <= 1 ? 1 : 3;
-
   const plan = getContentWorkspacePlan(owner);
-  const consumed = await consumeAiGeneration(owner.id, creditCost);
+  if (isFreeWorkspaceTrial(owner)) {
+    if (expectedDrafts > WORKSPACE_TRIAL_MAX_DRAFTS) {
+      return NextResponse.json(trialBulkGenerationNotice, { status: 403 });
+    }
+    if (typeof customInstructions === "string" && customInstructions.length > WORKSPACE_TRIAL_INSTRUCTION_LIMIT) {
+      return NextResponse.json({ error: "Keep trial content instructions to 3,000 characters or fewer." }, { status: 400 });
+    }
+  }
+  const consumed = await consumeAiGeneration(owner.id, trialContentDraftCost(expectedDrafts));
   if (!consumed.allowed) {
-    const errorMsg = consumed.isTrial
-      ? "You have run out of free trial credits (10 credits limit). Please subscribe to continue generating content."
-      : `Your AI allowance of ${consumed.limit} generations is unavailable or used up. Upgrade your plan or wait for your next monthly allowance.`;
+    if (consumed.freeTrial) return NextResponse.json(trialAiCreditNotice(consumed.remaining), { status: 403 });
     return NextResponse.json({
-      error: errorMsg,
-      code: consumed.isTrial ? "SUBSCRIBE_REQUIRED" : "AI_GENERATION_LIMIT_REACHED",
-      plan,
+      error: `Your AI allowance of ${consumed.limit} generations is unavailable or used up. Upgrade your plan or wait for your next monthly allowance.`,
+      code: "AI_GENERATION_LIMIT_REACHED", plan,
     }, { status: 403 });
   }
 
@@ -140,7 +138,7 @@ export async function generateCalendarDrafts(req: NextRequest, { params }: { par
       clientName: calendar.clientName,
       recentContent: await recentContentMemory(id),
       campaignObjective: body.campaignObjective as string|undefined,
-      businessSummary: await getBusinessKnowledgeContext(id, String(customInstructions ?? ""), "content", { platforms: platforms as string[], contentStrategy: contentStrategy as string | undefined }),
+      businessSummary: await getBusinessKnowledgeContext(id, marketingQuery(body.campaignObjective, customInstructions), "content", { publicationDates:[startDate,endDate], platforms: platforms as string[], contentStrategy: contentStrategy as string | undefined }),
       startDate,
       endDate,
       postsPerWeek: (postsPerWeek as number | undefined) ?? 3,
@@ -180,6 +178,7 @@ export async function generateCalendarDrafts(req: NextRequest, { params }: { par
     const remaining=new Map<string,number>();for(const day of plannedSlots)for(const platform of platforms as string[]){const key=`${platform}:${day}`;remaining.set(key,(remaining.get(key)||0)+1);}
     for(const idea of ideas){const key=`${idea.platform}:${idea.postDate}`;if(!remaining.get(key))throw Error("Generated content does not match the planned dates and platforms.");remaining.set(key,remaining.get(key)!-1);}
 
+    const commentAutomation = await db.socialInboxSettings?.findUnique({ where: { calendarId: id }, select: { commentAutoReplyEnabled: true } });
     const rows = ideas.map((idea) => {
       if (!isRealDate(idea.postDate)) throw new Error("The generated content contains an invalid date. Please try again.");
       const postTime = schedules[idea.platform]?.time ?? "09:00";
@@ -195,6 +194,7 @@ export async function generateCalendarDrafts(req: NextRequest, { params }: { par
         hook: idea.hook || null, script: idea.script || null,
         caption: idea.caption || null, contentIdea: idea.contentIdea || null,
         cta: idea.cta || null, hashtags: idea.hashtags || null, isAiDraft: true,
+        ...(commentAutomation?.commentAutoReplyEnabled && (["INSTAGRAM", "FACEBOOK"].includes(idea.platform) || (idea.platform === "TIKTOK" && process.env.TIKTOK_COMMENTS_ENABLED === "true")) ? { commentAutoReplySince: new Date() } : {}),
       };
     });
 
@@ -231,7 +231,15 @@ return NextResponse.json({
   });
 
   try {
-    await refundAiGeneration(owner.id, typeof creditCost === "number" ? creditCost : 1);
+    if (!consumed.freeTrial) await db.contentWorkspaceUsage.updateMany({
+      where: {
+        creatorId: owner.id, cycleStart: consumed.cycleStart,
+        aiGenerationsUsed: { gt: 0 },
+      },
+      data: {
+        aiGenerationsUsed: { decrement: 1 },
+      },
+    });
   } catch (refundError) {
     console.error("[Calendar AI Generation] Allowance refund failed", {
       calendarId: id,
