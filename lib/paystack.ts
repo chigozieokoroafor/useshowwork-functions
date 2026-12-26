@@ -212,6 +212,152 @@ export async function fetchCustomerSubscriptions(customerCode: string) {
  * webhook, specifically so this can be called later without needing to
  * look anything up from Paystack first.
  */
+
+/**
+ * Recover a missing cancellation token from the exact subscription.
+ * Never discover a subscription using an email address alone.
+ */
+export async function recoverCancellationToken(
+  subscriptionCode: string,
+  customerCode: string
+): Promise<string> {
+  if (!subscriptionCode || !customerCode) {
+    throw new Error("Subscription ownership cannot be verified");
+  }
+
+  const res = await fetch(
+    `${PAYSTACK_BASE_URL}/subscription/${encodeURIComponent(subscriptionCode)}`,
+    {
+      cache: "no-store",
+      headers: {
+        Authorization: `Bearer ${paystackSecretKey()}`,
+      },
+    }
+  );
+
+  if (!res.ok) {
+    throw new Error("Subscription verification failed");
+  }
+
+  const result = await res.json();
+  const subscription = result?.data;
+
+  if (
+    result?.status !== true ||
+    subscription?.subscription_code !== subscriptionCode ||
+    subscription?.customer?.customer_code !== customerCode ||
+    typeof subscription?.email_token !== "string" ||
+    !subscription.email_token.trim()
+  ) {
+    throw new Error("Subscription credentials could not be verified");
+  }
+
+  return subscription.email_token;
+}
+
+/**
+ * Inspect an exact recurring subscription without modifying it.
+ * Ownership must match the stored Paystack customer.
+ */
+export async function inspectRecurringSubscription(
+  subscriptionCode: string,
+  customerCode: string
+) {
+  if (!subscriptionCode || !customerCode) {
+    throw new Error("Subscription identity is incomplete");
+  }
+
+  const response = await fetch(
+    `${PAYSTACK_BASE_URL}/subscription/${encodeURIComponent(subscriptionCode)}`,
+    {
+      headers: {
+        Authorization: `Bearer ${paystackSecretKey()}`,
+      },
+      cache: "no-store",
+      signal: AbortSignal.timeout(15000),
+    }
+  );
+
+  if (!response.ok) {
+    throw new Error("Subscription verification failed");
+  }
+
+  const result = await response.json();
+  const data = result?.data;
+
+  if (
+    result?.status !== true ||
+    data?.subscription_code !== subscriptionCode ||
+    data?.customer?.customer_code !== customerCode
+  ) {
+    throw new Error("Subscription ownership could not be verified");
+  }
+
+  const status = String(data.status ?? "").trim().toLowerCase();
+
+  if (!status) {
+    throw new Error("Subscription status is unavailable");
+  }
+
+  const nextPaymentDate = data.next_payment_date
+    ? new Date(data.next_payment_date)
+    : null;
+
+  return {
+    subscriptionCode,
+    status,
+    renewalDisabled: ["non-renewing", "cancelled", "completed"].includes(status),
+    emailToken:
+      typeof data.email_token === "string" && data.email_token.trim()
+        ? data.email_token
+        : null,
+    nextPaymentDate:
+      nextPaymentDate && Number.isFinite(nextPaymentDate.getTime())
+        ? nextPaymentDate
+        : null,
+  };
+}
+
+/**
+ * Disable recurring billing and independently verify the resulting state.
+ * Never interpret a provider error as successful cancellation.
+ */
+export async function confirmRecurringCancellation(
+  subscriptionCode: string,
+  customerCode: string
+) {
+  const before = await inspectRecurringSubscription(
+    subscriptionCode,
+    customerCode
+  );
+
+  if (before.renewalDisabled) {
+    return { before, after: before, alreadyDisabled: true };
+  }
+
+  if (!before.emailToken) {
+    throw new Error("Cancellation token is unavailable");
+  }
+
+  try {
+    await cancelSubscription(subscriptionCode, before.emailToken);
+  } catch {
+    // The provider may have processed the request before
+    // the response was lost. Verify before reporting failure.
+  }
+
+  const after = await inspectRecurringSubscription(
+    subscriptionCode,
+    customerCode
+  );
+
+  if (!after.renewalDisabled) {
+    throw new Error("Automatic renewal cancellation is not confirmed");
+  }
+
+  return { before, after, alreadyDisabled: false };
+}
+
 export async function cancelSubscription(subscriptionCode: string, emailToken: string) {
   const res = await fetch(`${PAYSTACK_BASE_URL}/subscription/disable`, {
     method: "POST",
@@ -223,10 +369,20 @@ export async function cancelSubscription(subscriptionCode: string, emailToken: s
   });
 
   if (!res.ok) {
-    throw new Error(`Paystack cancel subscription failed: ${await res.text()}`);
+    throw new Error(
+      `Paystack cancellation failed (HTTP ${res.status})`
+    );
   }
 
-  return res.json();
+  const result = await res.json();
+
+  if (result?.status !== true) {
+    throw new Error(
+      "Paystack did not confirm subscription cancellation"
+    );
+  }
+
+  return result;
 }
 
 /**

@@ -84,12 +84,54 @@ export async function generateCalendarDrafts(req: NextRequest, { params }: { par
     return NextResponse.json({ error: "Content groups are malformed." }, { status: 400 });
   }
 
+  const supportedObjectives = [
+    "Brand Awareness", "Engagement", "Audience Education",
+    "Lead Generation", "Product Adoption", "Sales / Conversion",
+  ];
+
+  let campaignObjective: string | undefined;
+
+  if (body.campaignObjective !== undefined &&
+      (typeof body.campaignObjective !== "string" ||
+       body.campaignObjective.length > 300)) {
+    return NextResponse.json({ error: "Choose a concise campaign objective." }, { status: 400 });
+  }
+
+  if (body.campaignObjectives !== undefined) {
+    const values = body.campaignObjectives;
+
+    if (!Array.isArray(values) ||
+        values.length > supportedObjectives.length ||
+        values.some(value => typeof value !== "string" || !supportedObjectives.includes(value))) {
+      return NextResponse.json({ error: "Choose valid content objectives." }, { status: 400 });
+    }
+
+    const selected = [...new Set(values as string[])];
+    const primary = body.primaryObjective;
+
+    if (primary !== undefined &&
+        (typeof primary !== "string" || !selected.includes(primary))) {
+      return NextResponse.json({ error: "The primary objective must be selected." }, { status: 400 });
+    }
+
+    campaignObjective = selected.length
+      ? `Objectives: ${selected.join("; ")}.${primary ? ` Primary: ${primary}.` : " Balance selected objectives."}`
+      : undefined;
+  } else {
+    if (body.primaryObjective !== undefined) {
+      return NextResponse.json({ error: "Select objectives before choosing a primary objective." }, { status: 400 });
+    }
+    campaignObjective = typeof body.campaignObjective === "string"
+      ? body.campaignObjective.trim() || undefined
+      : undefined;
+  }
+
   let expectedDrafts: number;
   try {
     expectedDrafts = generationCount(String(startDate), String(endDate), (postsPerWeek as number|undefined) ?? 3, platforms as string[], contentStrategy as string|undefined, contentGroups as string[][]|undefined).drafts;
     scheduledContentDate(String(startDate), "09:00", typeof body.timeZone === "string" ? body.timeZone : "UTC");
     if (!expectedDrafts) throw Error("No publishing slots fall in this range.");
-    if (body.campaignObjective !== undefined && (typeof body.campaignObjective !== "string" || body.campaignObjective.length>300)) throw Error("Choose a concise campaign objective.");
+
   } catch(error) { return NextResponse.json({error:error instanceof Error?error.message:"Invalid publishing rhythm."},{status:400}); }
   const calendar = await db.socialCalendar.findUnique({ where: { id } });
   if (!calendar) return NextResponse.json({ error: "Calendar not found" }, { status: 404 });
@@ -123,6 +165,7 @@ export async function generateCalendarDrafts(req: NextRequest, { params }: { par
       return NextResponse.json({ error: "Keep trial content instructions to 3,000 characters or fewer." }, { status: 400 });
     }
   }
+  console.info("AI_GENERATION_STAGE", { jobId, stage: "allowance" });
   const consumed = await consumeAiGeneration(owner.id, trialContentDraftCost(expectedDrafts));
   if (!consumed.allowed) {
     if (consumed.freeTrial) return NextResponse.json(trialAiCreditNotice(consumed.remaining), { status: 403 });
@@ -134,11 +177,12 @@ export async function generateCalendarDrafts(req: NextRequest, { params }: { par
 
   let generationPhase = "generation";
   try {
+    console.info("AI_GENERATION_STAGE", { jobId, stage: "knowledge_and_generation" });
     const ideas = await generateContentCalendar({
       clientName: calendar.clientName,
       recentContent: await recentContentMemory(id),
-      campaignObjective: body.campaignObjective as string|undefined,
-      businessSummary: await getBusinessKnowledgeContext(id, marketingQuery(body.campaignObjective, customInstructions), "content", { publicationDates:[startDate,endDate], platforms: platforms as string[], contentStrategy: contentStrategy as string | undefined }),
+      campaignObjective,
+      businessSummary: await getBusinessKnowledgeContext(id, marketingQuery(campaignObjective, customInstructions), "content", { publicationDates:[startDate,endDate], platforms: platforms as string[], contentStrategy: contentStrategy as string | undefined }),
       startDate,
       endDate,
       postsPerWeek: (postsPerWeek as number | undefined) ?? 3,
@@ -164,6 +208,7 @@ export async function generateCalendarDrafts(req: NextRequest, { params }: { par
       },
     });
     generationPhase = "validation";
+    console.info("AI_GENERATION_STAGE", { jobId, stage: "validation", count: ideas.length });
     for (const idea of ideas) {
       let brief;
       try { brief = parseCreativeBrief(idea.creativeBrief); }
@@ -200,6 +245,7 @@ export async function generateCalendarDrafts(req: NextRequest, { params }: { par
 
   // Two bulk writes atomically preserve the initial brief and its version history.
 generationPhase = "persistence";
+console.info("AI_GENERATION_STAGE", { jobId, stage: "saving_drafts" });
 const posts = await db.$transaction(async tx=>{
   const created=await tx.calendarPost.createManyAndReturn({data:rows});
   const snapshots=created.filter(post=>post.creativeBrief).map(post=>({postId:post.id,generationNumber:1,postDate:post.postDate,platform:post.platform,postType:post.postType,category:post.category,hook:post.hook,script:post.script,caption:post.caption,contentIdea:post.contentIdea,cta:post.cta,hashtags:post.hashtags,creativeBrief:post.creativeBrief as Prisma.InputJsonValue}));
@@ -207,6 +253,7 @@ const posts = await db.$transaction(async tx=>{
   return created;
 },{timeout:20000});
 
+console.info("AI_GENERATION_STAGE", { jobId, stage: "notification" });
 await notifyCalendarWorkflow({
   kind: "generated", calendarId: id, actorId: creator.id, key: jobId ?? posts[0]?.id ?? "",
   postIds: posts.map(post => post.id), range: [startDate, endDate],

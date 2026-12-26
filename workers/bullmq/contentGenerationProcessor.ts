@@ -69,8 +69,21 @@ export async function processContentGenerationJob(job: Job<ContentGenerationJobD
       scheduleStrategy,
       platformSchedules,
       campaignObjective,
+      campaignObjectives,
+      primaryObjective,
       timeZone,
     } = payload;
+
+    let resolvedObjective: string | undefined;
+    if (Array.isArray(campaignObjectives)) {
+      const selected = [...new Set(campaignObjectives.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim()))];
+      const primary = typeof primaryObjective === "string" && primaryObjective.trim() ? primaryObjective.trim() : undefined;
+      resolvedObjective = selected.length
+        ? `Objectives: ${selected.join("; ")}.${primary ? ` Primary: ${primary}.` : " Balance selected objectives."}`
+        : undefined;
+    } else {
+      resolvedObjective = typeof campaignObjective === "string" && campaignObjective.trim() ? campaignObjective.trim() : undefined;
+    }
 
     if (!startDate || !endDate) {
       throw new Error("Missing required generation dates: startDate and endDate must be specified.");
@@ -105,9 +118,9 @@ export async function processContentGenerationJob(job: Job<ContentGenerationJobD
     const [businessSummary, recentContent] = await Promise.all([
       getBusinessKnowledgeContext(
         calendarId,
-        String(customInstructions ?? ""),
+        [resolvedObjective, typeof customInstructions === "string" ? customInstructions : ""].filter(Boolean).join("\n"),
         "content",
-        { platforms: (platforms || []) as string[], contentStrategy: contentStrategy as string | undefined }
+        { publicationDates: [String(startDate), String(endDate)], platforms: (platforms || []) as string[], contentStrategy: contentStrategy as string | undefined }
       ),
       recentContentMemory(calendarId),
     ]);
@@ -118,7 +131,7 @@ export async function processContentGenerationJob(job: Job<ContentGenerationJobD
       clientName: calendar.clientName,
       businessSummary,
       recentContent,
-      campaignObjective: typeof campaignObjective === "string" ? campaignObjective : undefined,
+      campaignObjective: resolvedObjective,
       startDate,
       endDate,
       postsPerWeek: typeof postsPerWeek === "number" ? postsPerWeek : 3,

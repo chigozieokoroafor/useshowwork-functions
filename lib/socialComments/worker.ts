@@ -14,13 +14,9 @@ export async function processCommentAutomation() {
     process.env.SHOWWORK_SHARED_DATA_URL
   )
     return { checked: 0, failed: 0 };
-  const managers = (process.env.INSTAGRAM_LOGIN_PREVIEW_CREATOR_IDS ?? "")
-    .split(",")
-    .map((id) => id.trim())
-    .filter(Boolean);
   const platforms = ["INSTAGRAM", "FACEBOOK"];
   if (process.env.TIKTOK_COMMENTS_ENABLED === "true") platforms.push("TIKTOK");
-  if (process.env.META_COMMENTS_ENABLED !== "true" || !managers.length)
+  if (process.env.META_COMMENTS_ENABLED !== "true")
     return { checked: 0, failed: 0 };
   await db.$executeRaw`
  INSERT INTO "CommentPoll" ("connectionId","postId")
@@ -31,14 +27,82 @@ export async function processCommentAutomation() {
  UNION SELECT s."platformPostId" FROM "PublishedSocialPost" s JOIN "CalendarPost" cp ON cp.id=s."calendarPostId"
  WHERE s."socialConnectionId"=c.id AND s.status='PUBLISHED' AND cp."deletedAt" IS NULL
  ) posts ON posts.id IS NOT NULL
- WHERE c.status='CONNECTED' AND c.platform::text=ANY(${platforms}::text[]) AND w."managerId"=ANY(${managers}::text[])
+ WHERE c.status='CONNECTED' AND c.platform::text=ANY(${platforms}::text[])
+ AND (
+   (
+     c.platform::text='FACEBOOK'
+     AND regexp_split_to_array(
+       coalesce(c."tokenScopes", ''), '[,[:space:]]+'
+     ) @> ARRAY[
+       'pages_read_engagement',
+       'pages_read_user_content',
+       'pages_manage_engagement'
+     ]::text[]
+   )
+   OR (
+     c.platform::text='INSTAGRAM'
+     AND (
+       (
+         'instagram_business_basic' = ANY(
+           regexp_split_to_array(coalesce(c."tokenScopes", ''), '[,[:space:]]+')
+         )
+         AND 'instagram_business_manage_comments' = ANY(
+           regexp_split_to_array(coalesce(c."tokenScopes", ''), '[,[:space:]]+')
+         )
+       )
+       OR (
+         NOT ('instagram_business_basic' = ANY(
+           regexp_split_to_array(coalesce(c."tokenScopes", ''), '[,[:space:]]+')
+         ))
+         AND 'instagram_manage_comments' = ANY(
+           regexp_split_to_array(coalesce(c."tokenScopes", ''), '[,[:space:]]+')
+         )
+       )
+     )
+   )
+   OR c.platform::text='TIKTOK'
+ )
  AND NOT EXISTS (SELECT FROM "CommentPoll" q WHERE q."connectionId"=c.id AND q."postId"=posts.id)
  LIMIT 500 ON CONFLICT DO NOTHING`;
   const jobs = await db.$queryRaw<{ connectionId: string; postId: string }[]>`
  WITH ready AS (
  SELECT q.* FROM "CommentPoll" q JOIN "SocialConnection" c ON c.id=q."connectionId"
  JOIN "SocialCalendar" w ON w.id=c."calendarId"
- WHERE c.status='CONNECTED' AND c.platform::text=ANY(${platforms}::text[]) AND w."managerId"=ANY(${managers}::text[])
+ WHERE c.status='CONNECTED' AND c.platform::text=ANY(${platforms}::text[])
+ AND (
+   (
+     c.platform::text='FACEBOOK'
+     AND regexp_split_to_array(
+       coalesce(c."tokenScopes", ''), '[,[:space:]]+'
+     ) @> ARRAY[
+       'pages_read_engagement',
+       'pages_read_user_content',
+       'pages_manage_engagement'
+     ]::text[]
+   )
+   OR (
+     c.platform::text='INSTAGRAM'
+     AND (
+       (
+         'instagram_business_basic' = ANY(
+           regexp_split_to_array(coalesce(c."tokenScopes", ''), '[,[:space:]]+')
+         )
+         AND 'instagram_business_manage_comments' = ANY(
+           regexp_split_to_array(coalesce(c."tokenScopes", ''), '[,[:space:]]+')
+         )
+       )
+       OR (
+         NOT ('instagram_business_basic' = ANY(
+           regexp_split_to_array(coalesce(c."tokenScopes", ''), '[,[:space:]]+')
+         ))
+         AND 'instagram_manage_comments' = ANY(
+           regexp_split_to_array(coalesce(c."tokenScopes", ''), '[,[:space:]]+')
+         )
+       )
+     )
+   )
+   OR c.platform::text='TIKTOK'
+ )
  AND q."nextAt"<=NOW() ORDER BY q."nextAt" LIMIT 4 FOR UPDATE OF q SKIP LOCKED
  )
  UPDATE "CommentPoll" q SET "nextAt"=NOW()+interval '5 minutes'

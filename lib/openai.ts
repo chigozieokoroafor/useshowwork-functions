@@ -213,6 +213,10 @@ import { normalizeReplyProfile, REPLY_TONES, type ReplyProfile } from "@/lib/soc
     assertGenerationFits(instructions, request.input, settings.maxOutputTokens, settings.model);
     const started = Date.now();
     let status = "failed";
+    console.info("CONTENT_AI_STAGE_STARTED", {
+      stage, model: settings.model,
+      timeoutMs: settings.timeoutMs
+    });
     try {
       const result = await callOpenAI({ ...request, instructions, ...settings, contentMode: true });
       status = "completed";
@@ -288,7 +292,7 @@ Use documented offerings, audience needs, saved research and earlier strategies.
     const sensitive = isSensitiveMessage(latestInbound);
     const careProfile = normalizeReplyProfile(profile);
     const tone = REPLY_TONES.find(item => item.value === careProfile.tone)!;
-    const voice = `Write a natural chat reply for this business. Follow the customer’s current intent. Never claim to be human.
+    const voice = `Write a natural, context-aware customer conversation for this business. Be helpful, commercially aware and emotionally appropriate. Follow the customer's current intent rather than forcing every conversation towards a sale. Never claim to be human.
 ${businessSummary?.includes("BRAND_PERSONALITY_CONTEXT_V1") ? "Interpret the saved brand personality as a coherent default voice. Humour must never make complaints or sensitive replies playful. Safety and handoff rules always take priority." : ""}
 Selected tone: ${tone.label}. ${tone.instruction} Adapt to the saved brand personality and customer language, stay calm for complaints. Use emojis only with explicit manager permission.
 ${conversationGuidance}
@@ -311,7 +315,7 @@ ${mode === "draft" ? "This is a staff draft, never an automatic send. A team mem
       procedureQuestion ? "Explain the published procedure only. No staff action has been requested. Do not volunteer a handoff." :
       /\b(?:pickup|pick up)\b/i.test(latestInbound) ? "This is a preference. State only relevant published pickup hours or location. Do not mention orders, acceptance, payment, staff or readiness. paymentAction must be none." :
       /\b(?:no pepper|allerg|nut.free|gluten.free)\b/i.test(latestInbound) ? "Dietary constraint. If the ingredient is unverified, state that limitation explicitly. Never imply the dish meets the constraint just because it is mild. Say 'I can’t confirm the pepper content' for unknown pepper levels." :
-      "Answer only this question. No closing questions or team offers. Ask one missing detail if needed. Never propose a purchase. No operational claims.";
+      "Apply conversational intelligence to the current intent. Answer directly, acknowledge relevant emotions, and use conversation history. For greetings or genuine discovery, ask one useful question when appropriate. For buying interest, explain a documented next step without pressure. For closure, stop naturally. No unsolicited team offers, payment instructions or operational claims.";
     const promptInstructions=voice+"\nCurrent turn guidance (subject to the above safeguards): "+turnGuard;
     const safeInput = maskSensitiveValue({
       clientName: clientName.slice(0, 200), platform, participantName: participantName?.slice(0, 200),

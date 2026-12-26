@@ -11,7 +11,7 @@ function config() {
 }
 
 export function canPreviewInstagramLogin(actorId: string) {
-  return !!config() && (process.env.INSTAGRAM_LOGIN_PREVIEW_CREATOR_IDS ?? "").split(",").some(id => id.trim() === actorId);
+  return !!config() && !!actorId?.trim();
 }
 
 export function buildInstagramDirectLoginUrl(state: string, commentPreview = false) {
